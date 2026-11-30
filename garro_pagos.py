@@ -81,7 +81,7 @@ COLUMNAS = {
 
 TIPOS = {
     "pagos": {
-        "id_pago": _I, "fec_pago": _T, "nro_pago": _I, "obs_pago": _V, "nro_suc_pago": _I, "fec_carga_pago": _T,
+        "id_pago": _I, "fec_pago": _T, "nro_pago": _D, "obs_pago": _V, "nro_suc_pago": _D, "fec_carga_pago": _T,
         "fk_id_operario": _I, "fk_id_proveedor": _I, "fk_id_tipo_pago": _I,
     },
     "efectivo_medio_de_pago": gm.TIPOS["efectivo_medio_de_pago"],
