@@ -357,14 +357,14 @@ TABLAS: list[tuple[str, str, list[tuple[str, str]]]] = [
 
 ARCHIVO_CONFIG = ".env.garro-sync"
 # Versión del paquete: debe coincidir con $Version de install.ps1 (lo comprueba un test).
-VERSION = "v1.10.2"
+VERSION = "v1.11.0"
 DIR_PAQUETE = os.path.dirname(os.path.abspath(__file__))
 # Argumentos EXACTOS con que arrancan las dos tareas programadas (copia diaria y pedidos; un test los compara con
 # install.ps1). La actualización remota los usa en su autochequeo con GARRO_SYNC_AUTOCHEQUEO=1.
 ARGV_TAREAS = ([], ["--si-hay-pedido"])
 # Los módulos que importa cualquiera de los caminos de las tareas.
-MODULOS_DE_LAS_TAREAS = ("garro_recuperar", "garro_cargas", "garro_escritor", "garro_movimientos", "garro_comandos",
-                         "garro_actualizar", "garro_copia", "comparar_movimientos", "relevar_compras")
+MODULOS_DE_LAS_TAREAS = ("garro_recuperar", "garro_cargas", "garro_escritor", "garro_movimientos", "garro_pagos", "garro_comandos",
+                         "garro_actualizar", "garro_copia", "comparar_movimientos", "comparar_pagos", "relevar_compras")
 LOG_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "garro_sync.log")
 # Clave fija del candado: dos corridas de garro-sync nunca la toman a la vez.
 CLAVE_LOCK = 329001

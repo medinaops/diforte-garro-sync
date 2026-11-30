@@ -1,7 +1,7 @@
-"""Carga de comprobantes de compra y de movimientos de fondos en Gestión Integral: escritor.
+"""Carga de comprobantes de compra, movimientos de fondos y órdenes de pago en Gestión Integral: escritor.
 
-Escribe en la base del programa lo que planificaron `garro_cargas.py` (compras) y `garro_movimientos.py` (egresos
-de fondos en efectivo o por transferencia), igual que lo hace el programa cuando una persona los carga a mano. Es la única parte de garro-sync que escribe en Garro, así que está encerrada:
+Escribe en la base del programa lo que planificaron `garro_cargas.py` (compras), `garro_movimientos.py` (egresos
+de fondos en efectivo o por transferencia) y `garro_pagos.py` (órdenes de pago a proveedores), igual que lo hace el programa cuando una persona los carga a mano. Es la única parte de garro-sync que escribe en Garro, así que está encerrada:
 
   - APAGADA por defecto: hace falta `CARGAS=1` en el .env, y para escribir de verdad también `CARGAS_REAL=1`
     (además del interruptor del lado de Supabase). Sin las dos llaves, todo se procesa en seco.
@@ -27,11 +27,12 @@ import json
 import os
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import garro_cargas as gc
 import garro_movimientos as gm
+import garro_pagos as gp
 import garro_sync as g
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -49,9 +50,15 @@ LOCK_TABLAS = ("LOCK TABLE comprobantes_compras, asientos_contables, pagos_en_co
 # medios (efectivo y movimientos bancarios) también las escriben los recibos y los pagos del programa: no se bloquean,
 # para no frenarlos; la carga las relee y las verifica antes de confirmar.
 LOCK_TABLAS_MOVIMIENTO = "LOCK TABLE movimientos_fondos IN SHARE ROW EXCLUSIVE MODE"
-CLASE_COMPRA, CLASE_MOVIMIENTO = "compra", gm.CLASE
-CLASES_DE_LA_COLA = (CLASE_COMPRA, CLASE_MOVIMIENTO)
-COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS}
+# Una orden de pago bloquea las tablas que escribe y de las que lee saldos: `pagos` (la numeración y el repetido), los
+# asientos (el número del mes), las imputaciones y los comprobantes (el saldo que se paga).
+LOCK_TABLAS_PAGO = ("LOCK TABLE pagos, asientos_contables, pagos_en_comprobantes_compras, comprobantes_compras "
+                    "IN SHARE ROW EXCLUSIVE MODE")
+CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO = "compra", gm.CLASE, gp.CLASE
+CLASES_DE_LA_COLA = (CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO)
+# Las clases que se piden a la cola, en el orden de la función; si el servidor no conoce alguna, se pide con menos.
+CLASES_SIN_PAGO = (CLASE_COMPRA, CLASE_MOVIMIENTO)
+COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS, **gp.COLUMNAS}
 
 # Orden de las tablas hijas en `escrito` (y, al revés, el de borrado).
 TABLAS_ESCRITO = (
@@ -695,6 +702,285 @@ def verificar_movimiento(cur, plan: gm.Plan, escrito: dict) -> None:
         raise AssertionError("Hay un asiento colgado del movimiento: el plan no tenía ninguno.")
 
 
+# ------------------------------------------------------------------ órdenes de pago
+
+# Total de un comprobante en centavos con TODO lo que lo compone: renglones con sus descuentos, IVA e impuesto interno
+# por unidad, más las percepciones (la fórmula del análisis del 30/11/2026). `c` es la tabla de comprobantes.
+_TOTAL_COMPLETO_CENTAVOS = """round((
+      coalesce((SELECT sum(i.can_item_comprobante_compra::numeric * (i.imp_neto_item_comprobante_compra::numeric
+                           * (1 + i.porc_desc_item_comprobante_compra::numeric / 100)
+                           * (1 + c.porc_desc_comprobante_compra::numeric / 100)
+                           * (1 + i.porc_iva_item_comprobante_compra::numeric / 100)
+                           + coalesce(i.imp_int_item_comprobante_compra, 0)::numeric))
+                FROM items_comprobantes_compras AS i WHERE i.fk_id_comprobante_compra = c.id_comprobante_compra), 0)
+    + coalesce((SELECT sum(r.imp_regimen_especial_x_comprobante_compra::numeric)
+                FROM regimenes_especiales_x_comprobantes_compras AS r
+                WHERE r.fk_id_comprobante_compra = c.id_comprobante_compra), 0)) * 100)"""
+_IMPUTADO_CENTAVOS = """coalesce((SELECT round(sum(x.imp_pago_en_comprobante_compra::numeric) * 100)
+                                 FROM pagos_en_comprobantes_compras AS x
+                                 WHERE x.fk_id_comprobante_compra = c.id_comprobante_compra), 0)"""
+_COMPROBANTES_CON_SALDO = f"""
+    SELECT c.id_comprobante_compra, c.fec_comprobante_compra, c.fk_id_tipo_comprobante_compra, c.nro_suc_comprobante_compra,
+           c.nro_comprobante_compra, {_TOTAL_COMPLETO_CENTAVOS}, {_IMPUTADO_CENTAVOS}
+    FROM comprobantes_compras AS c
+    WHERE c.estado_comprobante_compra = 'activo' AND c.genera_cta_cte IS TRUE AND c.fk_id_proveedor = %s"""
+_COMPROBANTES_POR_ID = f"""
+    SELECT c.id_comprobante_compra, c.fec_comprobante_compra, c.fk_id_tipo_comprobante_compra, c.nro_suc_comprobante_compra,
+           c.nro_comprobante_compra, {_TOTAL_COMPLETO_CENTAVOS}, {_IMPUTADO_CENTAVOS}
+    FROM comprobantes_compras AS c WHERE c.id_comprobante_compra = ANY(%s) ORDER BY 1"""
+_PAGOS_PARECIDOS = f"""
+    SELECT p.id_pago, p.nro_pago, p.fec_pago,
+           (SELECT round(sum(m.imp), 2) FROM ({_MEDIOS_DE_PAGO}) AS m WHERE m.pago = p.id_pago)
+    FROM pagos AS p WHERE p.fk_id_proveedor = %s AND p.fec_pago::date BETWEEN %s AND %s ORDER BY 1"""
+_OTROS_MEDIOS_DEL_PAGO = """
+    SELECT (SELECT count(*) FROM cheques_en_pagos WHERE fk_id_pago = %s)
+         + (SELECT count(*) FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago = %s)
+         + (SELECT count(*) FROM cheques_propios_en_pagos WHERE fk_id_pago = %s)
+         + (SELECT count(*) FROM notas_creditos_compras_en_pagos WHERE fk_id_pago = %s)"""
+CLAVE_DEL_MEDIO = {"efectivo": "fk_id_efectivo_medio_de_pago", "transferencia": "fk_id_movimiento_cuenta_bancaria"}
+
+
+def _comprobante_con_saldo(fila) -> dict:
+    cid, fecha, tipo, suc, nro, total, imputado = fila
+    return {"id": cid, "fecha": fecha, "tipo": tipo, "suc": suc, "nro": nro, "total": gc.r2(int(total) / 100),
+            "saldo": gc.r2((int(total) - int(imputado)) / 100)}
+
+
+def dependencia_de(carga: dict, payload: dict) -> dict | None:
+    """La dependencia de un pago de la cola: {id, estado, modo, comprobante_id, total_plan} o None."""
+    dep = carga.get("dependencia") if carga.get("dependencia") is not None else payload.get("dependencia")
+    return dep if isinstance(dep, dict) else None
+
+
+def objetivo_virtual(propuesta: dict, dep: dict) -> dict | None:
+    """Para una compra que solo se simuló: un comprobante que todavía no existe, con el saldo del plan de esa compra."""
+    total = gc._numero(dep.get("total_plan"))
+    if total is None or total <= 0:
+        return None
+    imp = propuesta.get("imputacion") if isinstance(propuesta.get("imputacion"), dict) else {}
+    cid = gc._entero(imp.get("comprobante_id"))
+    return {"id": cid if cid is not None else 0, "total": gc.r2(total), "saldo": gc.r2(total)}
+
+
+def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], largos: dict[str, int | None],
+                          dependencia: dict | None = None) -> gp.Referencias:
+    """Lo que el planificador de órdenes de pago necesita saber de la base, leído dentro de la transacción de la carga
+    (con las tablas ya bloqueadas: el número, el grupo de asiento y los saldos no cambian hasta el COMMIT).
+    `dependencia` es la de la cola; con una compra simulada el comprobante a pagar es virtual (saldo = `total_plan`)."""
+    p = propuesta if isinstance(propuesta, dict) else {}
+    pid = gc.proveedor_garro_id(p)
+    proveedor = None
+    if pid is not None:
+        cur.execute("SELECT id_proveedor, raz_soc_proveedor, es_activo FROM proveedores WHERE id_proveedor = %s", (pid,))
+        fila = cur.fetchone()
+        if fila:
+            proveedor = {"id": fila[0], "razon_social": fila[1], "activo": _verdadero(fila[2])}
+
+    cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
+                (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
+    filas = cur.fetchall()
+    operario_id = filas[0][0] if len(filas) == 1 else None
+
+    cur.execute("SELECT id_caja, habilitada FROM cajas WHERE id_caja = %s", (gp.CAJA,))
+    fila = cur.fetchone()
+    caja = {"id": fila[0], "habilitada": fila[1]} if fila else None
+
+    cuenta = None
+    medios = p.get("medios") if isinstance(p.get("medios"), list) else []
+    cuenta_id = next((gc._entero(m.get("cuenta_bancaria_id")) for m in medios
+                      if isinstance(m, dict) and m.get("medio") == "transferencia"), None)
+    if cuenta_id is not None:
+        cur.execute("""SELECT id_cuenta_bancaria, es_activa, fk_id_plan_de_cuenta FROM cuentas_bancarias
+                       WHERE id_cuenta_bancaria = %s""", (cuenta_id,))
+        fila = cur.fetchone()
+        if fila:
+            cuenta = {"id": fila[0], "activa": fila[1], "plan": fila[2]}
+
+    # La cuenta de efectivo de la configuración (columna `fk_id_plan_de_cuenta_efectivo`); si no existe, queda en None y frena.
+    cuenta_proveedores = cuenta_efectivo = None
+    cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'planes_de_cuentas_config' "
+                "AND column_name = 'fk_id_plan_de_cuenta_efectivo'")
+    if cur.fetchone() is not None:
+        cur.execute("SELECT fk_id_plan_de_cuenta_proveedor, fk_id_plan_de_cuenta_efectivo FROM planes_de_cuentas_config")
+        filas = cur.fetchall()
+        if len(filas) == 1:
+            cuenta_proveedores, cuenta_efectivo = filas[0][0], filas[0][1]
+
+    cur.execute("SELECT coalesce(max(nro_pago), 0) + 1 FROM pagos WHERE nro_suc_pago = %s", (gp.SUCURSAL,))
+    siguiente_nro = cur.fetchone()[0]
+
+    fecha = _fecha_de(p)
+    siguiente_grupo = None
+    if fecha is not None:
+        desde = datetime(fecha.year, fecha.month, 1)
+        hasta = datetime(fecha.year + (fecha.month == 12), fecha.month % 12 + 1, 1)
+        cur.execute("""SELECT coalesce(max(nro_grupo_asiento_contable), 0) + 1 FROM asientos_contables
+                       WHERE fec_asiento_contable >= %s AND fec_asiento_contable < %s""", (desde, hasta))
+        siguiente_grupo = cur.fetchone()[0]
+
+    objetivo, candidatos, parecidos = None, [], []
+    if proveedor is not None:
+        modo = (p.get("imputacion") or {}).get("modo") if isinstance(p.get("imputacion"), dict) else None
+        if modo == "automatica":
+            cur.execute(_COMPROBANTES_CON_SALDO + " AND c.fk_id_tipo_comprobante_compra <> ALL(%s) ORDER BY 1",
+                        (pid, list(gp.TIPOS_NOTA_DE_CREDITO)))
+            candidatos = [_comprobante_con_saldo(r) for r in cur.fetchall()]
+            candidatos = [c for c in candidatos if c["saldo"] > 0]
+        elif modo == "comprobante":
+            imp = p["imputacion"]
+            dep_estado = dependencia.get("estado") if dependencia else None
+            if dependencia and dep_estado == "simulada":
+                objetivo = objetivo_virtual(p, dependencia)
+            else:
+                cid = gc._entero(dependencia.get("comprobante_id")) if dependencia else gc._entero(imp.get("comprobante_id"))
+                if cid is not None:
+                    cur.execute(_COMPROBANTES_CON_SALDO + " AND c.id_comprobante_compra = %s AND c.fk_id_tipo_comprobante_compra = ANY(%s)",
+                                (pid, cid, list(gp.TIPOS_OBJETIVO)))
+                    filas = cur.fetchall()
+                    objetivo = _comprobante_con_saldo(filas[0]) if len(filas) == 1 else None
+        if fecha is not None:
+            cur.execute(_PAGOS_PARECIDOS, (pid, fecha - timedelta(days=gp.DIAS_DUPLICADO), fecha + timedelta(days=gp.DIAS_DUPLICADO)))
+            parecidos = [{"id": r[0], "nro": r[1], "fecha": r[2], "importe": None if r[3] is None else float(r[3])}
+                         for r in cur.fetchall()]
+    return gp.Referencias(
+        proveedor=proveedor, operario_id=operario_id, caja=caja, cuenta_bancaria=cuenta, cuenta_proveedores=cuenta_proveedores,
+        cuenta_efectivo=cuenta_efectivo, siguiente_nro_pago=None if siguiente_nro is None else int(siguiente_nro),
+        siguiente_grupo=siguiente_grupo, objetivo=objetivo, candidatos=candidatos, pagos_parecidos=parecidos,
+        largos=dict(largos))
+
+
+def escribir_pago(cur, plan: gp.Plan) -> dict:
+    """Escribe el plan de una orden de pago (sin commit) y devuelve los ids creados por tabla."""
+    escrito: dict = {t: [] for t in gp.TABLAS_ESCRITO}
+    pago = _insertar(cur, "pagos", plan.pago)
+    escrito["pagos"].append(pago)
+    for m in plan.medios:
+        medio = _insertar(cur, m["tabla"], m["fila"])
+        vinculo = _insertar(cur, m["tabla_vinculo"], m["vinculo"], fk_id_pago=pago, **{CLAVE_DEL_MEDIO[m["medio"]]: medio})
+        escrito[m["tabla"]].append(medio)
+        escrito[m["tabla_vinculo"]].append(vinculo)
+    asiento = _insertar(cur, "asientos_contables", plan.asiento["fila"], fk_id_pago=pago)
+    escrito["asientos_contables"].append(asiento)
+    for mov in plan.asiento["movimientos"]:
+        escrito["asientos_contables_movimientos"].append(
+            _insertar(cur, "asientos_contables_movimientos", mov, fk_id_asiento_contable=asiento))
+    for imputacion in plan.imputaciones:
+        escrito["pagos_en_comprobantes_compras"].append(
+            _insertar(cur, "pagos_en_comprobantes_compras", imputacion, fk_id_pago=pago))
+    escrito["clase"] = CLASE_PAGO
+    escrito["nro_pago"] = plan.nro_pago
+    return escrito
+
+
+def _ids_hijos_pago(cur, pago_id: int) -> dict[str, list[int]]:
+    """Lo que HOY cuelga de la orden de pago, con las mismas claves que `escrito` (listas ordenadas)."""
+    def ids(sql: str, *params) -> list[int]:
+        cur.execute(sql, params)
+        return sorted(r[0] for r in cur.fetchall())
+
+    cur.execute("""SELECT id_efectivo_medio_de_pago_en_pago, fk_id_efectivo_medio_de_pago
+                   FROM efectivo_medio_de_pago_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
+    efectivo = cur.fetchall()
+    cur.execute("""SELECT id_movimiento_cuenta_bancaria_en_pago, fk_id_movimiento_cuenta_bancaria
+                   FROM movimientos_cuenta_bancaria_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
+    banco = cur.fetchall()
+    asientos = ids("SELECT id_asiento_contable FROM asientos_contables WHERE fk_id_pago = %s", pago_id)
+    return {
+        "pagos": ids("SELECT id_pago FROM pagos WHERE id_pago = %s", pago_id),
+        "efectivo_medio_de_pago": sorted(r[1] for r in efectivo),
+        "efectivo_medio_de_pago_en_pagos": sorted(r[0] for r in efectivo),
+        "movimientos_cuentas_bancarias": sorted(r[1] for r in banco),
+        "movimientos_cuenta_bancaria_en_pagos": sorted(r[0] for r in banco),
+        "asientos_contables": asientos,
+        "asientos_contables_movimientos": ids(
+            "SELECT id_asiento_contable_movimiento FROM asientos_contables_movimientos WHERE fk_id_asiento_contable = ANY(%s)",
+            asientos),
+        "pagos_en_comprobantes_compras": ids(
+            "SELECT id_pago_en_comprobante_compra FROM pagos_en_comprobantes_compras WHERE fk_id_pago = %s", pago_id),
+    }
+
+
+def _esperadas_pago(plan: gp.Plan, escrito: dict) -> dict[str, dict]:
+    """Las filas completas que tendrían que haber quedado (una por tabla, salvo movimientos e imputaciones)."""
+    pid = escrito["pagos"][0]
+    filas = {"pagos": {"id_pago": pid, **plan.pago}}
+    for m in plan.medios:
+        medio_id = escrito[m["tabla"]][0]
+        filas[m["tabla"]] = {gp.COLUMNAS[m["tabla"]][0]: medio_id, **m["fila"]}
+        filas[m["tabla_vinculo"]] = {gp.COLUMNAS[m["tabla_vinculo"]][0]: escrito[m["tabla_vinculo"]][0], "fk_id_pago": pid,
+                                     CLAVE_DEL_MEDIO[m["medio"]]: medio_id, **m["vinculo"]}
+    filas["asientos_contables"] = {"id_asiento_contable": escrito["asientos_contables"][0], **plan.asiento["fila"], "fk_id_pago": pid}
+    return filas
+
+
+def verificar_pago(cur, plan: gp.Plan, escrito: dict) -> None:
+    """Relee lo escrito (misma transacción, antes del COMMIT) y comprueba que cierra: cada fila COMPLETA contra la del
+    plan (con los importes en centavos), el asiento movimiento por movimiento, las imputaciones y que no haya ninguna
+    otra fila colgada del pago ni un número repetido. Si no: excepción → ROLLBACK."""
+    pid = escrito["pagos"][0]
+    hijos = _ids_hijos_pago(cur, pid)
+    for tabla in gp.TABLAS_ESCRITO:
+        if hijos[tabla] != sorted(escrito[tabla]):
+            raise AssertionError(f"Lo escrito en {tabla} no coincide con lo que quedó en la base.")
+    if len(escrito["pagos_en_comprobantes_compras"]) != len(plan.imputaciones) \
+            or len(escrito["asientos_contables_movimientos"]) != len(plan.asiento["movimientos"]):
+        raise AssertionError("La cantidad de filas escritas no coincide con el plan.")
+    usadas = {m["tabla"] for m in plan.medios}
+    for tabla in ("efectivo_medio_de_pago", "movimientos_cuentas_bancarias"):
+        if tabla not in usadas and hijos[tabla]:
+            raise AssertionError("Quedó escrito un medio de pago que el plan no tenía.")
+
+    for tabla, esperada in _esperadas_pago(plan, escrito).items():
+        columnas = gp.COLUMNAS[tabla]
+        cur.execute(f'SELECT {", ".join(columnas)} FROM public."{tabla}" WHERE {columnas[0]} = %s', (esperada[columnas[0]],))
+        filas = cur.fetchall()
+        if len(filas) != 1:
+            raise AssertionError(f"La fila releída de {tabla} no es una sola.")
+        distintas = [c for c, v in zip(columnas, filas[0]) if not _igual(esperada[c], v)]
+        if distintas:
+            raise AssertionError(f"La fila releída de {tabla} no coincide con el plan ({', '.join(distintas)}).")
+
+    cur.execute("""SELECT fk_id_plan_de_cuenta, es_haber, imp_asiento_contable_movimiento, obs_asiento_contable_movimiento, es_debe
+                   FROM asientos_contables_movimientos WHERE fk_id_asiento_contable = %s
+                   ORDER BY id_asiento_contable_movimiento""", (escrito["asientos_contables"][0],))
+    leidos = cur.fetchall()
+    if any(obs != "" or debe is haber for _, haber, _, obs, debe in leidos):
+        raise AssertionError("Un movimiento del asiento no es exactamente debe o haber, o trae una observación.")
+    comparar_asiento(plan, [(cuenta, haber, importe) for cuenta, haber, importe, _, _ in leidos])
+
+    columnas = gp.COLUMNAS["pagos_en_comprobantes_compras"]
+    cur.execute(f'SELECT {", ".join(columnas)} FROM public."pagos_en_comprobantes_compras" WHERE fk_id_pago = %s ORDER BY 1', (pid,))
+    leidas = cur.fetchall()
+    esperadas = sorted(escrito["pagos_en_comprobantes_compras"])
+    if [r[0] for r in leidas] != esperadas:
+        raise AssertionError("Las imputaciones releídas no son las escritas.")
+    for ident, fila, imputacion in zip(esperadas, leidas, plan.imputaciones):
+        esperada = {"id_pago_en_comprobante_compra": ident, "fk_id_pago": pid, **imputacion}
+        distintas = [c for c, v in zip(columnas, fila) if not _igual(esperada[c], v)]
+        if distintas:
+            raise AssertionError(f"Una imputación releída no coincide con el plan ({', '.join(distintas)}).")
+    if leidas:
+        cur.execute(_COMPROBANTES_POR_ID, ([r[2] for r in leidas],))
+        for cid, _, _, _, _, total, imputado in cur.fetchall():
+            if int(imputado) > int(total) + 1:
+                raise AssertionError(f"Las imputaciones de pagos superan el total del comprobante {cid}.")
+
+    cur.execute(_OTROS_MEDIOS_DEL_PAGO, (pid,) * 4)
+    if cur.fetchone()[0]:
+        raise AssertionError("Del pago cuelga un cheque, otro medio o una nota de crédito que el plan no tenía.")
+    cur.execute("SELECT count(*) FROM pagos WHERE nro_suc_pago = %s AND nro_pago = %s", (gp.SUCURSAL, plan.nro_pago))
+    if cur.fetchone()[0] != 1:
+        raise AssertionError(f"El número de orden de pago {plan.nro_pago} quedó repetido (numero_ocupado).")
+
+
+def _resultado_pago(plan: gp.Plan, pago_id: int) -> dict:
+    """Lo que la cola recibe de una orden de pago cargada (en el plan; el id del comprobante es el que se imputó)."""
+    return {"clase": CLASE_PAGO, "pago_id": pago_id, "nro_suc_pago": gp.SUCURSAL, "nro_pago": plan.nro_pago,
+            "imputaciones": [{"comprobante_id": i["fk_id_comprobante_compra"], "importe": i["imp_pago_en_comprobante_compra"]}
+                             for i in plan.imputaciones],
+            "a_favor": plan.a_favor, "duplicado_de": plan.duplicado_de}
+
+
 # ------------------------------------------------------------------ diario local
 
 def _base_de(cfg: dict[str, str], base: str | None) -> str:
@@ -876,6 +1162,95 @@ def _buscar_movimiento_propio(cfg: dict[str, str], propuesta: dict, base: str | 
         con.close()
 
 
+def _pagos_de_otras_cargas(carga_id, nombre_base: str) -> set[int]:
+    """Ids de pagos que el diario local da por escritos por OTRA carga de esa base: nunca se toman por propios."""
+    ajenos: set[int] = set()
+    try:
+        with open(DIARIO, encoding="utf-8") as f:
+            for linea in f:
+                try:
+                    d = json.loads(linea)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("base") == nombre_base and d.get("evento") == "cargada" \
+                        and d.get("carga") != carga_id and isinstance(d.get("escrito"), dict):
+                    ajenos.update(x for x in d["escrito"].get("pagos", []) if isinstance(x, int))
+    except OSError:
+        pass
+    return ajenos
+
+
+def _buscar_pago_propio(cfg: dict[str, str], carga: dict, propuesta: dict, base: str | None,
+                        nombre_base: str) -> tuple[int | None, bool, dict]:
+    """Retomada de una orden de pago que se cortó sin saber si se escribió. Devuelve (id o None, conclusiva, extra);
+    `extra` trae `problema` («varios» o «huella») y `motivo`, o el número y lo imputado del que se encontró.
+    Primero el número de orden que el diario local alcanzó a anotar (evento «cargada» o «intento»): proveedor + usuario
+    del bot + sucursal 1 + ese número. Sin eso: proveedor + usuario del bot + fecha + total de los medios (en centavos),
+    sin contar los pagos que el diario da por escritos por otra carga. Un único resultado es «ya cargada» (si el diario
+    guardó la huella, tiene que coincidir); ninguno, se puede volver a cargar; más de uno, a revisar."""
+    payload = carga.get("payload") if isinstance(carga.get("payload"), dict) else {}
+    pid = gc.proveedor_garro_id(propuesta)
+    fecha = _fecha_de(propuesta)
+    total = gc._numero(payload.get("total_pesos"))
+    previo = diario_ultimo(carga.get("id"), ("cargada",), nombre_base)
+    anotado = previo or diario_ultimo(carga.get("id"), ("intento",), nombre_base) or {}
+    nro = anotado.get("nro_pago") if "nro_pago" in anotado else (anotado.get("escrito") or {}).get("nro_pago")
+    nro = gc._entero(nro)
+    if pid is None or (nro is None and (fecha is None or total is None)):
+        return None, False, {}
+    con = conectar_garro(cfg, solo_lectura=True, base=base)
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
+                    (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
+        operarios = cur.fetchall()
+        if len(operarios) != 1:
+            return None, False, {}
+        base_sql = "SELECT p.id_pago, p.nro_pago FROM pagos AS p WHERE p.fk_id_proveedor = %s AND p.fk_id_operario = %s AND p.nro_suc_pago = %s"
+        if nro is not None:
+            cur.execute(base_sql + " AND p.nro_pago = %s ORDER BY 1", (pid, operarios[0][0], gp.SUCURSAL, nro))
+        else:
+            cur.execute(base_sql + f""" AND p.fec_pago::date = %s AND (SELECT round(sum(m.imp) * 100)
+                                          FROM ({_MEDIOS_DE_PAGO}) AS m WHERE m.pago = p.id_pago) = %s ORDER BY 1""",
+                        (pid, operarios[0][0], gp.SUCURSAL, fecha, _centavos(total)))
+        ajenos = _pagos_de_otras_cargas(carga.get("id"), nombre_base)
+        encontrados = [{"id": r[0], "nro": r[1]} for r in cur.fetchall() if r[0] not in ajenos]
+        if len(encontrados) > 1:
+            ids = ", ".join(str(e["id"]) for e in encontrados)
+            return None, True, {"problema": "varios", "motivo": (
+                f"Esta orden de pago se cortó sin saber si se escribió, y hay más de un pago del bot que podría ser el suyo "
+                f"(ids {ids}): lo revisa una persona.")}
+        if not encontrados:
+            return None, True, {}
+        e = encontrados[0]
+        escrito = previo.get("escrito") if previo else None
+        if isinstance(escrito, dict) and escrito.get("huella"):
+            try:
+                normal = _normalizar_escrito(escrito)
+                if huella(cur, normal, gp.TABLAS_ESCRITO) != normal["huella"]:
+                    return e["id"], True, {"problema": "huella", "motivo": (
+                        f"El pago {e['id']} es el de esta carga, pero alguien lo modificó en el programa después de cargarlo "
+                        "(la huella no coincide): lo revisa una persona.")}
+            except ErrorDeshacer:
+                return e["id"], True, {"problema": "huella", "motivo": "El diario local de esta carga no es válido: lo revisa una persona."}
+        cur.execute("SELECT fk_id_comprobante_compra, imp_pago_en_comprobante_compra FROM pagos_en_comprobantes_compras "
+                    "WHERE fk_id_pago = %s ORDER BY 1", (e["id"],))
+        imputaciones = [{"comprobante_id": r[0], "importe": gc.r2(float(r[1]))} for r in cur.fetchall()]
+        a_favor = None if total is None else gc.r2(total - sum(i["importe"] for i in imputaciones))
+        return e["id"], True, {"nro_suc_pago": gp.SUCURSAL, "nro_pago": e["nro"], "imputaciones": imputaciones, "a_favor": a_favor}
+    finally:
+        con.close()
+
+
+def _estado_de_dependencia(dep: dict) -> str:
+    """El estado de la compra de la que depende un pago, como lo entiende el planificador. Una compra «cargada» solo vale
+    si se cargó en real; cualquier combinación rara (o sin modo) frena el pago."""
+    estado = dep.get("estado")
+    if estado == "cargada":
+        return "cargada" if dep.get("modo") == "real" else "inconsistente"
+    return estado if isinstance(estado, str) else "desconocido"
+
+
 def _incierta(resultado: dict, retomada: bool) -> dict:
     """En una retomada, lo que no sea «escrita ahora» ni un rechazo posterior a una búsqueda concluyente no se
     resuelve: no se sabe si quedó algo escrito."""
@@ -899,7 +1274,12 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
     if clase not in CLASES_DE_LA_COLA or (clase_propuesta and clase_cola and clase_propuesta != clase_cola):
         return {"estado": "rechazada", "codigo": "clase",
                 "motivo": "La clase de la carga no es una de las que se cargan, o no coincide entre la cola y la propuesta."}
-    movimiento = clase == CLASE_MOVIMIENTO
+    movimiento, pago = clase == CLASE_MOVIMIENTO, clase == CLASE_PAGO
+    dep = dependencia_de(carga, payload) if pago else None
+    aviso_virtual = None
+    if dep is not None and dep.get("estado") == "simulada" and not en_seco:
+        # La compra de la que depende solo se simuló: el pago se simula contra el plan de esa compra, nunca se escribe.
+        en_seco, aviso_virtual = True, "la compra de la que depende el pago solo se simuló: el pago se simuló contra su plan"
     # Una retomada de una carga real puede haber escrito antes de cortarse: LO PRIMERO es buscar lo propio,
     # aunque ahora la escritura esté apagada en esta instalación (si no, quedaría como rechazada por «ya cargado»
     # algo que cargó el bot). Una carga en seco nunca escribió nada: no busca y se simula normal.
@@ -911,7 +1291,9 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
     intento = diario_ultimo(carga.get("id"), ("intento",), nombre_base) if movimiento else True
     if retomada_real and intento:
         try:
-            if not movimiento and propuesta.get("numerar") is not None:
+            if pago:
+                existente, conclusiva, extra_busqueda = _buscar_pago_propio(cfg, carga, propuesta, base, nombre_base)
+            elif not movimiento and propuesta.get("numerar") is not None:
                 existente, conclusiva, extra_busqueda = _buscar_lo_propio_numerado(cfg, carga, propuesta, base, nombre_base)
             else:
                 existente, conclusiva = (_buscar_movimiento_propio if movimiento else _buscar_lo_propio)(cfg, propuesta, base)
@@ -921,20 +1303,25 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
             g.decir(f"{_ahora_txt()} (cargas) carga {carga.get('id')}: no se pudo buscar lo ya escrito: {_corto(e)}")
             return {"estado": "indeterminado", "codigo": "busqueda_fallida",
                     "motivo": "No se pudo comprobar si la carga ya estaba escrita; el detalle está en el log local."}
+        clave_id = "pago_id" if pago else "comprobante_id"
         if extra_busqueda.get("problema"):
             return {"estado": "revisar", "codigo": "varios_propios" if extra_busqueda["problema"] == "varios" else "huella_distinta",
-                    "motivo": extra_busqueda["motivo"], **({"comprobante_id": existente} if existente is not None else {})}
+                    "motivo": extra_busqueda["motivo"], **({clave_id: existente} if existente is not None else {})}
         if existente is not None:
             previo = diario_ultimo(carga.get("id"), ("cargada",), nombre_base)
-            id_propio = {"clase": CLASE_MOVIMIENTO, "movimiento_id": existente} if movimiento else {"comprobante_id": existente}
+            if pago:
+                id_propio = {"clase": CLASE_PAGO, "pago_id": existente}
+            else:
+                id_propio = {"clase": CLASE_MOVIMIENTO, "movimiento_id": existente} if movimiento else {"comprobante_id": existente}
             return {"estado": "cargada", **id_propio, "recuperada": True,
                     "escrito": previo.get("escrito") if previo else None,
-                    **({k: extra_busqueda[k] for k in ("punto_venta", "numero") if k in extra_busqueda})}
+                    **({k: extra_busqueda[k] for k in ("punto_venta", "numero", "nro_suc_pago", "nro_pago", "imputaciones", "a_favor")
+                        if k in extra_busqueda})}
         if not conclusiva:
             return {"estado": "indeterminado", "codigo": "busqueda_inconclusa",
                     "motivo": "No se pudo comprobar si la carga ya estaba escrita (usuario del bot, proveedor o descripción no únicos)."}
         cierre = (diario_ultimo(carga.get("id"), ("cargada", "deshecha"), nombre_base) or {}).get("evento")
-        if movimiento and cierre is None:
+        if (movimiento or (pago and diario_ultimo(carga.get("id"), ("intento",), nombre_base))) and cierre is None:
             # Hubo un intento, no consta que se haya confirmado ni deshecho y ahora no se encuentra nada: no se sabe si
             # el COMMIT se hizo y alguien lo borró, o si no llegó. No se replanifica.
             return {"estado": "indeterminado", "codigo": "intento_sin_resultado",
@@ -950,7 +1337,15 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
     try:
         con = conectar_garro(cfg, solo_lectura=en_seco, base=base)
         cur = con.cursor()
-        if movimiento:
+        if pago:
+            largos = verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+            if not en_seco:
+                cur.execute(LOCK_TABLAS_PAGO)
+            ref_pago = leer_referencias_pago(cur, propuesta, ahora, cfg, largos, dep)
+            plan_pago = gp.planificar(propuesta, ref_pago, ahora, payload.get("total_pesos"),
+                                      dependencia=None if dep is None else {"estado": _estado_de_dependencia(dep)})
+            resumen, importe = plan_pago.resumen(), plan_pago.importe
+        elif movimiento:
             largos = verificar_estructura(cur, gm.COLUMNAS, gm.TIPOS)
             if not en_seco:
                 cur.execute(LOCK_TABLAS_MOVIMIENTO)
@@ -966,19 +1361,26 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
             ref = leer_referencias(cur, propuesta, ahora, cfg, largos)
             plan = gc.planificar(payload, ref, ahora)
             resumen, importe = plan.resumen(), plan.total
-        numeracion = resumen.get("numeracion") if not movimiento else None
+        numeracion = resumen.get("numeracion") if not (movimiento or pago) else None
         if en_seco:
             con.rollback()
             if numeracion:
                 resumen["numeracion"] = {**numeracion, "nota": "a confirmar al cargar"}
-            return {"estado": "simulada", "plan": resumen}
+            return {"estado": "simulada", "plan": resumen, **({"aviso": aviso_virtual} if aviso_virtual else {}),
+                    **({"simulado": True, "nro_pago_propuesto": plan_pago.nro_pago} if pago else {})}
 
         try:
             diario_escribir("intento", carga, nombre_base, total=gc.r2(importe),
-                            **({"numeracion": {"punto_venta": numeracion["punto_venta"], "numero": numeracion["numero"]}} if numeracion else {}))
+                            **({"numeracion": {"punto_venta": numeracion["punto_venta"], "numero": numeracion["numero"]}} if numeracion else {}),
+                            **({"nro_pago": plan_pago.nro_pago} if pago else {}))
         except OSError as e:
             raise ErrorDiario(f"No se pudo anotar en el diario local: {e}") from e
-        if movimiento:
+        if pago:
+            escrito = escribir_pago(cur, plan_pago)
+            verificar_pago(cur, plan_pago, escrito)
+            escrito["huella"] = huella(cur, escrito, gp.TABLAS_ESCRITO)
+            identificador = _resultado_pago(plan_pago, escrito["pagos"][0])
+        elif movimiento:
             escrito = escribir_movimiento(cur, plan_mov)
             verificar_movimiento(cur, plan_mov, escrito)
             escrito["huella"] = huella(cur, escrito, gm.TABLAS_ESCRITO)
@@ -1002,7 +1404,8 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
         return {"estado": "cargada", **identificador, "escrito": escrito, "plan": resumen}
     except gc.NoCargable as e:
         _rollback(con)
-        return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje}
+        detalle = getattr(e, "detalle", None)
+        return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje, **({"detalle": detalle} if detalle else {})}
     except ErrorEstructura as e:
         _rollback(con)
         return _incierta({"estado": "error", "codigo": "estructura", "motivo": str(e)[:500]}, retomada)
@@ -1049,12 +1452,26 @@ def _destino(cfg: dict[str, str], sql: str, params: tuple = ()):
         con.close()
 
 
+def _clases_sql(clases: tuple[str, ...]) -> str:
+    return "SELECT garro.cargas_tomar(ARRAY[" + ",".join(f"'{c}'" for c in clases) + "])"
+
+
 def cola_tomar(cfg: dict[str, str]) -> dict | None:
-    """Toma la próxima carga de las clases que esta versión sabe escribir (compras y movimientos de fondos)."""
+    """Toma la próxima carga de las clases que esta versión sabe escribir (compras, movimientos de fondos y órdenes de
+    pago). Un servidor que no conoce una clase contesta 22023: se vuelve a pedir con las dos de siempre; uno sin la
+    función con clases (42883), con la versión sin argumentos."""
     try:
-        return _destino(cfg, "SELECT garro.cargas_tomar(ARRAY['compra','movimiento_fondo'])")
+        return _destino(cfg, _clases_sql(CLASES_DE_LA_COLA))
     except ColaSinFunciones:
         # La cola todavía no tiene la versión con clases (migración pendiente): las compras siguen como siempre.
+        return _destino(cfg, "SELECT garro.cargas_tomar()")
+    except Exception as e:
+        if getattr(e, "pgcode", None) != "22023":
+            raise
+    # La cola no conoce la clase `pago` (todavía no tiene su migración): sigue con compras y movimientos.
+    try:
+        return _destino(cfg, _clases_sql(CLASES_SIN_PAGO))
+    except ColaSinFunciones:
         return _destino(cfg, "SELECT garro.cargas_tomar()")
 
 
@@ -1154,7 +1571,7 @@ def pasada(cfg: dict[str, str]) -> None:
             en_seco = not (es_real and real_permitido)
             resultado = cargar_una(cfg, carga, en_seco=en_seco)
             if es_real and en_seco and resultado.get("estado") == "simulada":
-                resultado["aviso"] = "la escritura real está apagada en esta instalación"
+                resultado.setdefault("aviso", "la escritura real está apagada en esta instalación")
             g.decir(_linea_de_log(carga.get("id"), resultado))
             if resultado["estado"] == "indeterminado":
                 return  # sin resolver: la próxima pasada la recibe como retomada y busca si quedó escrita
@@ -1220,7 +1637,7 @@ def _normalizar_escrito(escrito: dict) -> dict:
     clase = escrito.get("clase", CLASE_COMPRA)
     if clase not in CLASES_DE_LA_COLA:
         raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito es de una clase desconocida.")
-    tablas = gm.TABLAS_ESCRITO if clase == CLASE_MOVIMIENTO else TABLAS_ESCRITO
+    tablas = {CLASE_MOVIMIENTO: gm.TABLAS_ESCRITO, CLASE_PAGO: gp.TABLAS_ESCRITO}.get(clase, TABLAS_ESCRITO)
     salida: dict = {"clase": clase}
     for tabla in tablas:
         lista = escrito.get(tabla, [])
@@ -1232,6 +1649,13 @@ def _normalizar_escrito(escrito: dict) -> dict:
         efectivo, banco = n(gm.TABLAS_EFECTIVO), n(gm.TABLAS_BANCO)
         if len(salida["movimientos_fondos"]) != 1 or sorted((efectivo, banco)) != [[0, 0], [1, 1]]:
             raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene un único movimiento con un único medio.")
+    elif clase == CLASE_PAGO:
+        efectivo, banco = len(salida["efectivo_medio_de_pago"]), len(salida["movimientos_cuentas_bancarias"])
+        if len(salida["pagos"]) != 1 or len(salida["asientos_contables"]) != 1 or not (efectivo or banco) or efectivo > 1 or banco > 1 \
+                or len(salida["efectivo_medio_de_pago_en_pagos"]) != efectivo \
+                or len(salida["movimientos_cuenta_bancaria_en_pagos"]) != banco \
+                or len(salida["asientos_contables_movimientos"]) != 1 + efectivo + banco:
+            raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene una única orden de pago con su asiento y sus medios.")
     elif len(salida["comprobantes_compras"]) != 1:
         raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene un único comprobante.")
     if not isinstance(escrito.get("huella"), str) or not escrito["huella"]:
@@ -1312,6 +1736,49 @@ def _filas_colgadas_movimiento(cur, escrito: dict) -> list[str]:
     return colgadas
 
 
+# Nombres de columna que apuntan a la orden de pago, a sus medios o a su asiento, aunque no tengan una FK declarada:
+# (nombre, es prefijo, tabla a la que apuntan).
+COLUMNAS_QUE_APUNTAN_PAGO = (("fk_id_pago", False, "pagos"), ("fk_id_asiento_contable", False, "asientos_contables"),
+                             ("fk_id_efectivo_medio_de_pago", True, "efectivo_medio_de_pago"),
+                             ("fk_id_movimiento_cuenta_bancaria", True, "movimientos_cuentas_bancarias"))
+
+
+def _filas_colgadas_pago(cur, escrito: dict) -> list[str]:
+    """Filas de otras tablas que usan lo que escribió una orden de pago (una imputación hecha por el programa, un recibo, una
+    conciliación, un asiento de reversa...). Se buscan por las claves foráneas declaradas hacia las tablas escritas y por el
+    nombre de la columna. Las filas propias no cuentan."""
+    destinos: dict[tuple[str, str], str] = {}
+    cur.execute("""SELECT cl.relname, a.attname, rf.relname
+                   FROM pg_constraint c
+                   JOIN pg_class cl ON cl.oid = c.conrelid JOIN pg_namespace n ON n.oid = cl.relnamespace
+                   JOIN pg_class rf ON rf.oid = c.confrelid
+                   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                   WHERE c.contype = 'f' AND n.nspname = 'public' AND rf.relname = ANY(%s)""", (list(gp.TABLAS_ESCRITO),))
+    for tabla, columna, referida in cur.fetchall():
+        destinos[(tabla, columna)] = referida
+    cur.execute("""SELECT c.table_name, c.column_name FROM information_schema.columns AS c
+                   JOIN information_schema.tables AS t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+                   WHERE c.table_schema = 'public' AND t.table_type = 'BASE TABLE'""")
+    for tabla, columna in cur.fetchall():
+        for nombre, prefijo, referida in COLUMNAS_QUE_APUNTAN_PAGO:
+            if columna == nombre or (prefijo and columna.startswith(nombre)):
+                destinos.setdefault((tabla, columna), referida)
+    colgadas = []
+    for (tabla, columna), referida in sorted(destinos.items()):
+        ids = escrito.get(referida)
+        if not ids:
+            continue
+        sql = f"SELECT count(*) FROM public.{_comillas(tabla)} WHERE {_comillas(columna)} = ANY(%s)"
+        params: list = [ids]
+        if tabla in COLUMNAS_TODAS:  # las filas propias no cuentan
+            sql += f" AND {COLUMNAS_TODAS[tabla][0]} <> ALL(%s)"
+            params.append(escrito.get(tabla) or [0])
+        cur.execute(sql, params)
+        if cur.fetchone()[0]:
+            colgadas.append(f"{tabla}.{columna}")
+    return colgadas
+
+
 def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = None) -> dict:
     """Borra lo que escribió una carga, solo si sigue EXACTAMENTE como se escribió (mismos ids y misma huella de
     contenido) y nada más cuelga de ello. Sin `confirmar` solo informa (sesión de solo lectura, sin bloqueos).
@@ -1321,11 +1788,24 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
     con = None
     try:
         escrito = _normalizar_escrito(_escrito_de_la_carga(cfg, carga_id, copia))
-        movimiento = escrito["clase"] == CLASE_MOVIMIENTO
-        tablas = gm.TABLAS_ESCRITO if movimiento else TABLAS_ESCRITO
+        movimiento, pago = escrito["clase"] == CLASE_MOVIMIENTO, escrito["clase"] == CLASE_PAGO
+        tablas = gm.TABLAS_ESCRITO if movimiento else gp.TABLAS_ESCRITO if pago else TABLAS_ESCRITO
         con = conectar_garro(cfg, solo_lectura=not confirmar, base=copia)
         cur = con.cursor()
-        if movimiento:
+        if pago:
+            verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+            if confirmar:
+                cur.execute(LOCK_TABLAS_PAGO)
+                # Las filas quedan tomadas hasta el COMMIT: nadie las edita ni las usa entre la comparación y el borrado.
+                for t in gp.TABLAS_ESCRITO:
+                    if escrito[t]:
+                        cur.execute(f'SELECT 1 FROM public."{t}" WHERE {COLUMNAS_TODAS[t][0]} = ANY(%s) ORDER BY {COLUMNAS_TODAS[t][0]} FOR UPDATE',
+                                    (escrito[t],))
+            cid = escrito["pagos"][0]
+            cur.execute("SELECT fk_id_operario FROM pagos WHERE id_pago = %s", (cid,))
+            fila = cur.fetchone()
+            etiqueta, clave_id = f"La orden de pago {cid}", "pago_id"
+        elif movimiento:
             verificar_estructura(cur, gm.COLUMNAS, gm.TIPOS)
             if confirmar:
                 cur.execute(LOCK_TABLAS_MOVIMIENTO)
@@ -1352,11 +1832,11 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
                     (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
         operarios = cur.fetchall()
-        if not movimiento and fila[0] != "activo":
+        if not (movimiento or pago) and fila[0] != "activo":
             raise ErrorDeshacer("no_activo", f"{etiqueta} no está activo.")
         if len(operarios) != 1 or fila[-1] != operarios[0][0]:
             raise ErrorDeshacer("no_es_del_bot", f"{etiqueta} no lo cargó el usuario del bot.")
-        hijos = _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos(cur, cid)
+        hijos = _ids_hijos_pago(cur, cid) if pago else _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos(cur, cid)
         for tabla in tablas:
             if hijos[tabla] != escrito[tabla]:
                 raise ErrorDeshacer("modificado", f"{etiqueta} fue modificado en el programa "
@@ -1364,9 +1844,10 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         if huella(cur, escrito, tablas) != escrito["huella"]:
             raise ErrorDeshacer("modificado", f"{etiqueta} fue modificado en el programa "
                                               "(cambió el contenido de alguna fila): anularlo desde el programa.")
-        colgadas = _filas_colgadas_movimiento(cur, escrito) if movimiento else _filas_colgadas(cur, escrito)
+        colgadas = (_filas_colgadas_pago(cur, escrito) if pago else _filas_colgadas_movimiento(cur, escrito) if movimiento
+                    else _filas_colgadas(cur, escrito))
         if colgadas:
-            raise ErrorDeshacer("dependencias", f"Hay filas de otras tablas colgadas {'del movimiento' if movimiento else 'del comprobante'} "
+            raise ErrorDeshacer("dependencias", f"Hay filas de otras tablas colgadas {'del pago' if pago else 'del movimiento' if movimiento else 'del comprobante'} "
                                                 f"{cid} ({', '.join(colgadas)}): anularlo desde el programa.")
         borraria = {t: len(escrito[t]) for t in tablas}
         if not confirmar:
@@ -1423,7 +1904,7 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
 # ------------------------------------------------------------------ comandos
 
 def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
-    """Prueba de la instalación, solo lectura: la estructura de las dos recetas (compras y movimientos de fondos) y
+    """Prueba de la instalación, solo lectura: la estructura de las tres recetas (compras, movimientos de fondos y pagos) y
     las lecturas de referencia. Si alguna no coincide, el error dice cuál."""
     con = conectar_garro(cfg, solo_lectura=True, base=base)
     try:
@@ -1437,6 +1918,10 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
             largos_mov = verificar_estructura(cur, gm.COLUMNAS, gm.TIPOS)
         except ErrorEstructura as e:
             problemas.append(f"Movimientos de fondos: {e}")
+        try:
+            largos_pago = verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+        except ErrorEstructura as e:
+            problemas.append(f"Órdenes de pago: {e}")
         if problemas:
             raise ErrorEstructura(" | ".join(problemas))
         ref = leer_referencias(cur, {}, datetime.now(), cfg, largos)
@@ -1446,6 +1931,8 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
             t = r.tipo
             bien = t is not None and t.get("es_egreso") is True and t.get("es_ingreso") is False and t.get("genera_asiento") is False
             (tipos_ok if bien else tipos_con_problema).append(tipo_id)
+        rp = leer_referencias_pago(cur, {"medios": [{"medio": "transferencia", "cuenta_bancaria_id": gp.CUENTA_BANCARIA}],
+                                         "imputacion": {"modo": "automatica"}}, datetime.now(), cfg, largos_pago)
         con.rollback()
     finally:
         con.close()
@@ -1456,7 +1943,14 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
                 "tipos_ok": tipos_ok, "tipos_con_problema": tipos_con_problema,
                 "caja": r.caja is not None and r.caja.get("habilitada") is True,
                 "cuenta_bancaria": r.cuenta_bancaria is not None and r.cuenta_bancaria.get("activa") is True
-                and r.cuenta_bancaria.get("plan") == gm.PLAN_CUENTA_BANCARIO}}
+                and r.cuenta_bancaria.get("plan") == gm.PLAN_CUENTA_BANCARIO},
+            "ordenes_de_pago": {
+                "caja": rp.caja is not None and rp.caja.get("habilitada") is True,
+                "cuenta_bancaria": rp.cuenta_bancaria is not None and rp.cuenta_bancaria.get("activa") is True,
+                "cuenta_contable_del_banco_confirmada": rp.cuenta_bancaria is not None
+                and rp.cuenta_bancaria.get("plan") in gp.PLANES_BANCO_CONFIRMADOS,
+                "cuentas_de_configuracion": (rp.cuenta_proveedores, rp.cuenta_efectivo) == (gp.CUENTA_PROVEEDORES, gp.CUENTA_EFECTIVO),
+                "proximo_numero": rp.siguiente_nro_pago}}
 
 
 def _cargar_archivo(ruta: str) -> dict:
@@ -1475,7 +1969,7 @@ def _id_de_carga(texto: str):
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Carga de compras y movimientos de fondos en Gestión Integral (apagada por defecto)")
+    ap = argparse.ArgumentParser(description="Carga de compras, movimientos de fondos y órdenes de pago en Gestión Integral (apagada por defecto)")
     grupo = ap.add_mutually_exclusive_group(required=True)
     grupo.add_argument("--pasada", action="store_true", help="procesa la cola de cargas (lo que hace la tarea)")
     grupo.add_argument("--archivo", metavar="CARGA.JSON", help="planifica esa carga contra Garro en solo lectura")

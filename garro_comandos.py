@@ -138,10 +138,22 @@ def validar(tipo, args, cfg: dict[str, str]) -> dict:
     return normalizados
 
 
+CLASES_A_COMPARAR = {"movimiento_fondo": "comparar_movimientos.py", "pago": "comparar_pagos.py"}
+
+
+def _clase_a_comparar(args: dict) -> str:
+    if not isinstance(args["clase"], str) or args["clase"] not in CLASES_A_COMPARAR:
+        raise ErrorComando("clase tiene que ser movimiento_fondo o pago")
+    return args["clase"]
+
+
 def _validar(tipo, args, cfg: dict[str, str]) -> dict:
-    if tipo in ("version", "estructura", "indices", "perfil", "copia_medir"):
+    if tipo in ("version", "estructura", "indices", "copia_medir"):
         _solo(args, ())
         return {}
+    if tipo == "perfil":
+        a = _solo(args, ("clase",))
+        return {"clase": _clase_a_comparar(a)} if "clase" in a else {}
     if tipo in ("copia_crear", "copia_borrar"):
         a = _solo(args, ("base",), ("base",))
         return {"base": validar_base(a["base"], cfg)}
@@ -157,9 +169,14 @@ def _validar(tipo, args, cfg: dict[str, str]) -> dict:
             raise ErrorComando("escribir=true solo con la base de una copia: nunca se escribe en la base real")
         return {"payload": a["payload"], "escribir": escribir, "base": base}
     if tipo == "comparar":
-        a = _solo(args, ("base", "humano", "bot", "otro_tipo"), ("base", "humano", "bot"))
-        return {"base": validar_base(a["base"], cfg), "humano": _entero(a, "humano", 1, 2**31 - 1),
-                "bot": _entero(a, "bot", 1, 2**31 - 1), "otro_tipo": _booleano(a, "otro_tipo")}
+        a = _solo(args, ("base", "humano", "bot", "otro_tipo", "clase"), ("base", "humano", "bot"))
+        salida = {"base": validar_base(a["base"], cfg), "humano": _entero(a, "humano", 1, 2**31 - 1),
+                  "bot": _entero(a, "bot", 1, 2**31 - 1), "otro_tipo": _booleano(a, "otro_tipo")}
+        if "clase" in a:
+            salida["clase"] = _clase_a_comparar(a)
+            if salida["clase"] == "pago" and salida["otro_tipo"]:
+                raise ErrorComando("otro_tipo no aplica a las órdenes de pago")
+        return salida
     if tipo == "deshacer":
         a = _solo(args, ("carga_id", "base", "confirmar"), ("carga_id", "base"))
         if not isinstance(a["carga_id"], str) or not RE_CARGA_COPIA.fullmatch(a["carga_id"]):
@@ -193,7 +210,7 @@ def armar(tipo: str, a: dict, *, python: str, aqui: str, config: str, archivo: s
     if tipo == "indices":
         return [[python, s("garro_indices.py"), *cfg_arg]]
     if tipo == "perfil":
-        return [[python, s("comparar_movimientos.py"), "--perfil", *cfg_arg]]
+        return [[python, s(CLASES_A_COMPARAR[a.get("clase", "movimiento_fondo")]), "--perfil", *cfg_arg]]
     if tipo == "copia_medir":
         return [[python, s("garro_copia.py"), "--medir", *cfg_arg]]
     if tipo == "copia_crear":
@@ -210,7 +227,8 @@ def armar(tipo: str, a: dict, *, python: str, aqui: str, config: str, archivo: s
             argv += ["--base", a["base"]]
         return [argv + cfg_arg]
     if tipo == "comparar":
-        argv = [python, s("comparar_movimientos.py"), "--base", a["base"], "--humano", str(a["humano"]), "--bot", str(a["bot"])]
+        argv = [python, s(CLASES_A_COMPARAR[a.get("clase", "movimiento_fondo")]), "--base", a["base"], "--humano", str(a["humano"]),
+                "--bot", str(a["bot"])]
         if a["otro_tipo"]:
             argv.append("--otro-tipo")
         return [argv + cfg_arg]
@@ -608,7 +626,7 @@ def _cerrar_actualizacion_cortada(cfg: dict[str, str], aqui: str) -> None:
 
 # ---------------------------------------------------------------- autochequeo
 
-MODULOS = ("garro_recuperar", "garro_indices", "garro_sync", "garro_cargas", "garro_movimientos", "garro_escritor", "garro_copia", "comparar_movimientos",
+MODULOS = ("garro_recuperar", "garro_indices", "garro_sync", "garro_cargas", "garro_movimientos", "garro_pagos", "garro_escritor", "garro_copia", "comparar_movimientos", "comparar_pagos",
            "relevar_compras", "garro_actualizar", "garro_comandos")
 
 

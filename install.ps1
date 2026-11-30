@@ -45,7 +45,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ---------------------------------------------------------------- constantes
-$Version         = "v1.10.2"
+$Version         = "v1.11.0"
 $Repo            = "medinaops/diforte-garro-sync"
 # Version de lo que define las tareas programadas (seccion "Tareas programadas" de este script: nombres, horarios, repeticion,
 # limite de tiempo, MultipleInstances, tipo de sesion). SUBIRLA cada vez que esa seccion cambie: una actualizacion remota
@@ -64,15 +64,17 @@ $PythonSha256    = "0eb85c2dfccccf1b17352de4c397f69194035b7d37149eacc16f1147d93d
 $HashesPaquete = @{
     "actualizar-ahora.bat" = "82b5fc5df5775d5d6680c085c5b5f417cc5f7658be8ecc8a3b9029218776e177"
     "comparar_movimientos.py" = "3de754be993c11a7e670bdf8094943e785368890a7e7c4a85e45ad5e1f16b65a"
+    "comparar_pagos.py" = "df9672e14f3a2ae37144c8747dc15240f53c8939c3f9573adc336f19d7aee564"
     "garro_actualizar.py" = "aafe70dc24f419395f9bbecab999893335ef760ecd2018dd3745018fa6352ea9"
     "garro_cargas.py" = "b10a943d1f591709212b7215ce9699980741a7fc77a21f37c915d57539fb8ab5"
-    "garro_comandos.py" = "6f9ad8754e6fe6c2f206134a9a4742bf7890a6b234edab6401474353983d839a"
+    "garro_comandos.py" = "10a58d066bb0b87feb6a20c3e836bdb4631ffd16ba9479dbd8fcf8c34dff7841"
     "garro_copia.py" = "af865884867187d7a997fdb618336b9bf9b0f83f83a2079fe5bf6da9920b991c"
-    "garro_escritor.py" = "14caddb6a40223eace41f61d1f54212e27ea52cb2f4283de0db9de7bd662b025"
+    "garro_escritor.py" = "3d8939001b871a23c27c9714c5414bf2c5a80b7425136ee832d968e4f70ab574"
     "garro_indices.py" = "d5f2f1451dde8099cb21a006b95dfa5af41e79e376bb4972cbc4203f9460e51b"
     "garro_movimientos.py" = "55a202fef5a0d24d5a84c0dea3aa15ab6ab5cebb52f5281c75ad18316e21ff9d"
+    "garro_pagos.py" = "0adb946ee17b5fc3d005e7330da2d83293b655fbd752cd79fdbd8a503c9a34dd"
     "garro_recuperar.py" = "daf51e14803bf670b23a41a5cc6b1a6b1206b06c728d8665c292a8c1b47d7273"
-    "garro_sync.py" = "c195c73d73cbd96f78ee180a8bd2fc6c9323eef5f5a18e9f03161ac188dc66cf"
+    "garro_sync.py" = "c3caaaef97d5a875512835615177eaa2832e4bc695195f44b0fe030de937d7e7"
     "relevar_compras.py" = "ee9eb74799f97ce01be1a794add4da18836dc5b233d9314ba8e2c66d1e656056"
     "requirements.txt" = "b3e919e8eac4bfae6f8d92ab116ee3fef65ce487bc818cbcbb38228be74e3703"
     "supabase-ca-2021.crt" = "700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7"

@@ -836,8 +836,8 @@ class FlujoDeMovimiento(Base):
         self.assertEqual(r["estado"], "simulada")
 
     def test_clase_desconocida_o_que_no_coincide_se_rechaza_sin_conectar(self):
-        for p, cola in (({"clase": "pago"}, None), ({"clase": "compra"}, "movimiento_fondo"), (propuesta_mov(), "compra"),
-                        ({"clase": ["compra"]}, None), ({"clase": 1}, None), ({}, "pago")):
+        for p, cola in (({"clase": "cheque"}, None), ({"clase": "compra"}, "movimiento_fondo"), (propuesta_mov(), "compra"),
+                        ({"clase": ["compra"]}, None), ({"clase": 1}, None), ({}, "cheque")):
             with mock.patch.object(ge, "conectar_garro") as conectar:
                 carga = {"id": 1, "modo": "real", "payload": {"propuesta": p}}
                 if cola:
@@ -954,10 +954,10 @@ class RetomadaDeMovimiento(Base):
 
 
 class ColaDeMovimientos(Base):
-    def test_toma_las_dos_clases(self):
+    def test_toma_las_tres_clases(self):
         with mock.patch.object(ge, "_destino", return_value={"id": 1}) as destino:
             self.assertEqual(ge.cola_tomar({}), {"id": 1})
-        self.assertEqual(destino.call_args.args[1], "SELECT garro.cargas_tomar(ARRAY['compra','movimiento_fondo'])")
+        self.assertEqual(destino.call_args.args[1], "SELECT garro.cargas_tomar(ARRAY['compra','movimiento_fondo','pago'])")
 
     def test_sin_la_funcion_nueva_las_compras_siguen_con_la_vieja(self):
         llamadas = []
@@ -969,7 +969,7 @@ class ColaDeMovimientos(Base):
             return {"id": 3}
         with mock.patch.object(ge, "_destino", side_effect=destino):
             self.assertEqual(ge.cola_tomar({}), {"id": 3})
-        self.assertEqual(llamadas, ["SELECT garro.cargas_tomar(ARRAY['compra','movimiento_fondo'])", "SELECT garro.cargas_tomar()"])
+        self.assertEqual(llamadas, ["SELECT garro.cargas_tomar(ARRAY['compra','movimiento_fondo','pago'])", "SELECT garro.cargas_tomar()"])
         with mock.patch.object(ge, "_destino", side_effect=ge.ColaSinFunciones()):
             with self.assertRaises(ge.ColaSinFunciones):
                 ge.cola_tomar({})
@@ -979,7 +979,7 @@ class ColaDeMovimientos(Base):
 
     def test_una_clase_que_el_servidor_no_conoce_nunca_llega_a_escribir(self):
         # Una cola vieja o con una clase nueva puede devolver cualquier cosa: se rechaza, no se escribe.
-        cola = [{"id": 1, "modo": "real", "clase": "pago", "payload": {"propuesta": {}}}]
+        cola = [{"id": 1, "modo": "real", "clase": "cheque", "payload": {"propuesta": {}}}]
         res = mock.MagicMock()
         with mock.patch.object(ge, "cola_tomar", side_effect=lambda c: cola.pop(0) if cola else None), \
                 mock.patch.object(ge, "conectar_garro") as conectar, mock.patch.object(ge, "cola_resolver", res):

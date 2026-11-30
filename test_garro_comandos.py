@@ -97,6 +97,18 @@ class Validacion(unittest.TestCase):
             invalido(self, "comparar", {"base": BASE, "humano": 5, "bot": 6, **malo})
         invalido(self, "comparar", {"base": BASE, "humano": 5}, texto="faltan")
 
+    def test_comparar_y_perfil_aceptan_la_clase_pago(self):
+        ok = gc.validar("comparar", {"base": BASE, "humano": 5, "bot": 6, "clase": "pago"}, CFG)
+        self.assertEqual(ok, {"base": BASE, "humano": 5, "bot": 6, "otro_tipo": False, "clase": "pago"})
+        self.assertEqual(gc.validar("comparar", {"base": BASE, "humano": 5, "bot": 6, "clase": "movimiento_fondo"}, CFG)["clase"], "movimiento_fondo")
+        for malo in ("compra", "pagos", "", None, 1, ["pago"]):
+            invalido(self, "comparar", {"base": BASE, "humano": 5, "bot": 6, "clase": malo})
+            invalido(self, "perfil", {"clase": malo})
+        invalido(self, "comparar", {"base": BASE, "humano": 5, "bot": 6, "clase": "pago", "otro_tipo": True}, texto="otro_tipo")
+        self.assertEqual(gc.validar("perfil", {"clase": "pago"}, CFG), {"clase": "pago"})
+        self.assertEqual(gc.validar("perfil", {}, CFG), {})
+        invalido(self, "perfil", {"base": BASE})
+
     def test_deshacer_solo_cargas_de_copia(self):
         r = gc.validar("deshacer", {"carga_id": "copia-1700000000", "base": BASE}, CFG)
         self.assertEqual(r, {"carga_id": "copia-1700000000", "base": BASE, "confirmar": False})
@@ -165,6 +177,15 @@ class Invocaciones(unittest.TestCase):
                          [["/py", s("garro_escritor.py"), "--deshacer", "copia-9", "--base", BASE, "--confirmar", *c]])
         self.assertEqual(self.armar("deshacer", {"base": BASE, "carga_id": "copia-9"}),
                          [["/py", s("garro_escritor.py"), "--deshacer", "copia-9", "--base", BASE, *c]])
+
+    def test_comparar_y_perfil_de_pagos_usan_su_propio_script(self):
+        s = lambda n: os.path.join("/pk", n)  # noqa: E731
+        c = ["--config", "/pk/.env"]
+        self.assertEqual(self.armar("comparar", {"base": BASE, "humano": 3, "bot": 4, "otro_tipo": False, "clase": "pago"}),
+                         [["/py", s("comparar_pagos.py"), "--base", BASE, "--humano", "3", "--bot", "4", *c]])
+        self.assertEqual(self.armar("comparar", {"base": BASE, "humano": 3, "bot": 4, "otro_tipo": False, "clase": "movimiento_fondo"}),
+                         [["/py", s("comparar_movimientos.py"), "--base", BASE, "--humano", "3", "--bot", "4", *c]])
+        self.assertEqual(self.armar("perfil", {"clase": "pago"}), [["/py", s("comparar_pagos.py"), "--perfil", *c]])
 
     def test_escritor_archivo_sin_escribir_es_la_simulacion_de_siempre(self):
         [argv] = self.armar("escritor_archivo", {"payload": {}}, archivo="/pk/c.json")
@@ -1053,8 +1074,8 @@ class ArranqueDeLaTarea(unittest.TestCase):
     def test_la_recuperacion_corre_antes_que_argparse_y_que_cualquier_import_del_paquete(self):
         import ast
         arbol = ast.parse(open(os.path.join(AQUI, "garro_sync.py"), encoding="utf-8").read())
-        paquete = {"garro_cargas", "garro_escritor", "garro_movimientos", "garro_comandos", "garro_actualizar", "garro_copia",
-                   "comparar_movimientos", "relevar_compras", "garro_recuperar", "garro_sync"}
+        paquete = {"garro_cargas", "garro_escritor", "garro_movimientos", "garro_pagos", "garro_comandos", "garro_actualizar", "garro_copia",
+                   "comparar_movimientos", "comparar_pagos", "relevar_compras", "garro_recuperar", "garro_sync"}
         for nodo in arbol.body:  # nada del paquete se importa al cargar garro_sync
             if isinstance(nodo, (ast.Import, ast.ImportFrom)):
                 nombres = {a.name.split(".")[0] for a in nodo.names} | ({nodo.module.split(".")[0]} if isinstance(nodo, ast.ImportFrom) and nodo.module else set())
@@ -1125,7 +1146,8 @@ class ArranqueDeLaTarea(unittest.TestCase):
         import actualizar_hashes as ah
         for m in g.MODULOS_DE_LAS_TAREAS:
             self.assertIn(f"{m}.py", ah.ARCHIVOS)
-        for m in ("garro_cargas", "garro_escritor", "garro_movimientos", "garro_comandos", "garro_actualizar", "garro_copia", "comparar_movimientos"):
+        for m in ("garro_cargas", "garro_escritor", "garro_movimientos", "garro_pagos", "garro_comandos", "garro_actualizar", "garro_copia",
+                  "comparar_movimientos", "comparar_pagos"):
             self.assertIn(m, g.MODULOS_DE_LAS_TAREAS)
 
 
