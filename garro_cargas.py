@@ -330,6 +330,18 @@ def imputar_pagos_a_cuenta(total: float, pagos: list[dict]) -> list[tuple[int, f
     return a
 
 
+def _dia(x) -> date | None:
+    """El día de una fecha de pago (datetime, date o texto AAAA-MM-DD…); None si no se entiende (ese pago no se usa)."""
+    if isinstance(x, datetime):
+        return x.date()
+    if isinstance(x, date):
+        return x
+    try:
+        return date.fromisoformat(str(x)[:10])
+    except ValueError:
+        return None
+
+
 def armar(*, tipo: dict, proveedor: dict, punto_venta: int, numero: int, fecha: date, ahora: datetime,
           descuento_pct: float, renglones: list[dict], percepciones: list[dict], ref: Referencias,
           fecha_contable: datetime | None = None, operario_id: int | None = None) -> Plan:
@@ -443,7 +455,10 @@ def armar(*, tipo: dict, proveedor: dict, punto_venta: int, numero: int, fecha: 
 
     imputaciones = []
     if tipo.get("es_ctacte"):
-        for pago, importe in imputar_pagos_a_cuenta(total, ref.pagos_a_cuenta):
+        # El programa solo aplica los pagos a cuenta con fecha de pago igual o anterior a la del comprobante (220 de 220
+        # imputaciones al guardar una compra, análisis del 30/11/2026: el pago 1235 del 04/11 no se aplicó a la compra 1708 del 01/11).
+        anteriores = [x for x in ref.pagos_a_cuenta if _dia(x.get("fecha")) is not None and _dia(x.get("fecha")) <= fecha]
+        for pago, importe in imputar_pagos_a_cuenta(total, anteriores):
             imputaciones.append({"fk_id_pago": pago, "imp_pago_en_comprobante_compra": r3(importe),
                                  "es_saldo_pago_anterior": False, "imp_neto_pago_en_comprobante_compra": 0})
 

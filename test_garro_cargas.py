@@ -127,6 +127,24 @@ class PlanFacturaA(unittest.TestCase):
         self.assertTrue(r["asiento"])
 
 
+class PagosACuentaPorFecha(unittest.TestCase):
+    # carga_base: Factura A del 2026-11-20 por 1210.
+    def test_pago_posterior_a_la_factura_no_se_imputa(self):
+        # Como el programa: el pago 1235 del 04/11 no se aplicó a la compra 1708 del 01/11 (220 de 220 casos).
+        ref = ref_base(pagos_a_cuenta=[{"id": 7, "fecha": datetime(2026, 11, 21, 9, 0), "resto": 5000.0}])
+        self.assertEqual(gc.planificar(carga_base(), ref, AHORA).imputaciones, [])
+
+    def test_pago_del_mismo_dia_o_anterior_si(self):
+        ref = ref_base(pagos_a_cuenta=[{"id": 6, "fecha": datetime(2026, 11, 20, 18, 0), "resto": 200.0},
+                                       {"id": 8, "fecha": datetime(2026, 11, 25, 9, 0), "resto": 5000.0}])
+        imp = gc.planificar(carga_base(), ref, AHORA).imputaciones
+        self.assertEqual([(i["fk_id_pago"], i["imp_pago_en_comprobante_compra"]) for i in imp], [(6, 200.0)])
+
+    def test_fecha_ilegible_no_se_usa(self):
+        ref = ref_base(pagos_a_cuenta=[{"id": 9, "fecha": None, "resto": 500.0}])
+        self.assertEqual(gc.planificar(carga_base(), ref, AHORA).imputaciones, [])
+
+
 class PlanRemitoX(unittest.TestCase):
     def test_sin_asiento_ni_imputaciones_aunque_haya_pagos(self):
         ref = ref_base(pagos_a_cuenta=[{"id": 1, "fecha": "2026-01-01", "resto": 5000.0}], **REF_X)
