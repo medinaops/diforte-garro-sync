@@ -302,6 +302,11 @@ def imputar_pagos_a_cuenta(total: float, pagos: list[dict]) -> list[tuple[int, f
 
     Es lo que hace el programa al guardar una Factura A (37 de 38 cargas reales; la que no coincide
     es la primera del relevamiento, con el estado previo incompleto). En los Remito X no imputa.
+
+    «Más viejo» = fecha y hora del pago, con desempate por número (v1.11.2). Reconstrucción de la historia
+    del 01/12/2026 (Facturas A con pagos a cuenta): 216 donde los dos órdenes dan lo mismo, 7 donde difieren y
+    las 7 siguen la fecha y hora (6 de Never SRL, p. ej. la 9-12129 usó el pago 1060 antes que el 1046 y el 1047),
+    ninguna sigue el número. Antes de esa evidencia, cuando los órdenes diferían se rechazaba (`pagos_orden_dudoso`).
     """
     con_resto = [p for p in pagos if p["resto"] > RESTO_DESPRECIABLE]
     dudosos = [p["id"] for p in con_resto if p["resto"] < RESTO_MINIMO_CONFIRMADO]
@@ -309,25 +314,14 @@ def imputar_pagos_a_cuenta(total: float, pagos: list[dict]) -> list[tuple[int, f
         raise NoCargable("pago_resto_dudoso",
                          f"El proveedor tiene un pago a cuenta con un resto de centavos (pago {dudosos[0]}): "
                          "no está confirmado qué hace el programa en ese caso.")
-    por_id = sorted(con_resto, key=lambda p: p["id"])
-    por_fecha = sorted(con_resto, key=lambda p: (str(p["fecha"]), p["id"]))
-
-    def repartir(orden):
-        pendiente, salida = total, []
-        for p in orden:
-            if pendiente <= RESTO_DESPRECIABLE:
-                break
-            importe = min(p["resto"], pendiente)
-            salida.append((p["id"], importe))
-            pendiente -= importe
-        return salida
-
-    a, b = repartir(por_id), repartir(por_fecha)
-    if [x[0] for x in a] != [x[0] for x in b]:
-        raise NoCargable("pagos_orden_dudoso",
-                         "Los pagos a cuenta del proveedor no están en el mismo orden por número y por fecha: "
-                         "no está confirmado cuál usa el programa.")
-    return a
+    pendiente, salida = total, []
+    for p in sorted(con_resto, key=lambda p: (str(p["fecha"]), p["id"])):
+        if pendiente <= RESTO_DESPRECIABLE:
+            break
+        importe = min(p["resto"], pendiente)
+        salida.append((p["id"], importe))
+        pendiente -= importe
+    return salida
 
 
 def _dia(x) -> date | None:

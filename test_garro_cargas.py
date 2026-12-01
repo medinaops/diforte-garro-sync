@@ -336,11 +336,20 @@ class PagosACuenta(unittest.TestCase):
             gc.imputar_pagos_a_cuenta(500.0, [{"id": 1, "fecha": "2026-01-01", "resto": 0.50}])
         self.assertEqual(cm.exception.codigo, "pago_resto_dudoso")
 
-    def test_orden_por_id_distinto_del_orden_por_fecha_no_se_carga(self):
+    def test_orden_por_fecha_aunque_el_numero_diga_otra_cosa(self):
         pagos = [{"id": 1, "fecha": "2026-03-01", "resto": 300.0}, {"id": 2, "fecha": "2026-01-01", "resto": 300.0}]
-        with self.assertRaises(gc.NoCargable) as cm:
-            gc.imputar_pagos_a_cuenta(400.0, pagos)
-        self.assertEqual(cm.exception.codigo, "pagos_orden_dudoso")
+        self.assertEqual(gc.imputar_pagos_a_cuenta(400.0, pagos), [(2, 300.0), (1, 100.0)])
+
+    def test_mismo_dia_manda_la_hora_y_despues_el_numero(self):
+        # Caso Never SRL (01/12/2026): 1098 tiene número menor pero hora posterior a 1116 y 1105.
+        pagos = [{"id": 1095, "fecha": datetime(2026, 8, 21, 16, 15, 19), "resto": 162508.21},
+                 {"id": 1097, "fecha": datetime(2026, 8, 21, 16, 15, 19), "resto": 513120.72},
+                 {"id": 1098, "fecha": datetime(2026, 8, 24, 14, 5, 41), "resto": 41114050.57},
+                 {"id": 1105, "fecha": datetime(2026, 8, 24, 12, 42, 52), "resto": 8681.02},
+                 {"id": 1116, "fecha": datetime(2026, 8, 24, 8, 42, 39), "resto": 43811.68}]
+        r = gc.imputar_pagos_a_cuenta(5793279.0, pagos)
+        self.assertEqual([x[0] for x in r], [1095, 1097, 1116, 1105, 1098])
+        self.assertAlmostEqual(sum(x[1] for x in r), 5793279.0, places=2)
 
     def test_orden_distinto_pero_el_mismo_resultado_si_el_primero_cubre_todo(self):
         # Si lo que se imputa es el mismo pago en ambos órdenes, no hay ambigüedad.
