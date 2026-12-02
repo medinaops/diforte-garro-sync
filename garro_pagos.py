@@ -13,7 +13,8 @@ Contrato de la propuesta (`payload.propuesta`):
     clase "pago", proveedor_garro {id}, importe, fecha AAAA-MM-DD, caja 1,
     medios [{medio: "efectivo", importe} | {medio: "transferencia", importe, cuenta_bancaria_id: 11}
             | {medio: "otro", importe, descripcion}  (solo, y con imputacion automatica)],
-    referencia? {tipo: "nota_credito" | "recibo", punto_venta, numero} (con otro medio: para detectar repetidos),
+    referencia {tipo: "nota_credito" | "recibo", punto_venta, numero} (OBLIGATORIA con otro medio: sirve para detectar repetidos;
+        con una nota de crédito la descripción tiene que nombrar su pv-nro),
     imputacion {modo: "comprobante", comprobante_id? | origen_compra? ("n8n:<n>" con sufijo opcional ":[a-z]+", solo con dependencia)} | {modo: "automatica"},
     confirmar_duplicado (true solo si la persona dijo que igual se carga), requiere_revision (false).
 """
@@ -59,7 +60,11 @@ TOLERANCIA_DUPLICADO = 1.0
 DIAS_DUPLICADO = 2
 # Repetidos de un pago con otro medio: la descripción que nombra la misma nota (pv-nro) en estos días, o el mismo importe.
 DIAS_DUPLICADO_OTRO_DESCRIPCION = 180
-DIAS_DUPLICADO_OTRO_IMPORTE = 30
+DIAS_DUPLICADO_OTRO_IMPORTE = 60
+# Y cualquier otro medio con ese importe cargado (`fec_carga_pago`) en los últimos días: Administración atrasa `fec_pago`.
+DIAS_DUPLICADO_OTRO_CARGA = 60
+# Solo cuentan las notas de crédito cargadas como comprobante con fecha de los últimos días para frenar un pago con otro medio.
+DIAS_NC_PENDIENTE = 60
 REFERENCIAS_TIPOS = ("nota_credito", "recibo")
 LARGO_DESCRIPCION_OTRO = "otro_medio_de_pago.des_otro_medio_de_pago"
 LARGO_DESCRIPCION_OTRO_DEFECTO = 200
@@ -112,7 +117,8 @@ TIPOS = {
         "id_movimiento_cuenta_bancaria_en_pago": _I, "fk_id_pago": _I, "fk_id_movimiento_cuenta_bancaria": _I,
         "fk_id_caja": _I,
     },
-    "otro_medio_de_pago": {"id_otro_medio_de_pago": _I, "des_otro_medio_de_pago": _V, "imp_otro_medio_de_pago": _D},
+    # varchar en Garro; el espejo la declara text: se aceptan las dos.
+    "otro_medio_de_pago": {"id_otro_medio_de_pago": _I, "des_otro_medio_de_pago": (_V, "text"), "imp_otro_medio_de_pago": _D},
     "otro_medio_de_pago_en_pagos": {
         "id_otro_medio_de_pago_en_pago": _I, "fk_id_pago": _I, "fk_id_otro_medio_de_pago": _I, "fk_id_caja": _I,
     },
@@ -133,9 +139,23 @@ TABLAS_ESCRITO = (
     "movimientos_cuenta_bancaria_en_pagos", "otro_medio_de_pago", "otro_medio_de_pago_en_pagos",
     "asientos_contables", "asientos_contables_movimientos", "pagos_en_comprobantes_compras",
 )
+# Las dos tablas nuevas solo se exigen en la estructura de un pago que lleva otro medio o cuyo registro trae sus ids: un
+# desfase de ellas no puede frenar efectivo ni transferencia ni deshacer un pago de la v1.11.
+TABLAS_OTRO = ("otro_medio_de_pago", "otro_medio_de_pago_en_pagos")
+COLUMNAS_OTRO = {t: COLUMNAS[t] for t in TABLAS_OTRO}
+TIPOS_OTRO = {t: TIPOS[t] for t in TABLAS_OTRO}
+COLUMNAS_BASE = {t: c for t, c in COLUMNAS.items() if t not in TABLAS_OTRO}
+TIPOS_BASE = {t: c for t, c in TIPOS.items() if t not in TABLAS_OTRO}
+
+
+def estructura_de(con_otro: bool) -> tuple[dict, dict]:
+    """(columnas, tipos) que se verifican para un pago."""
+    return (COLUMNAS, TIPOS) if con_otro else (COLUMNAS_BASE, TIPOS_BASE)
+
+
 # Tablas que no entran a la huella de lo escrito si no tienen ids: así la huella de un pago escrito con v1.11 (que no las
 # conocía) sigue siendo la misma.
-TABLAS_HUELLA_OPCIONALES = ("otro_medio_de_pago", "otro_medio_de_pago_en_pagos")
+TABLAS_HUELLA_OPCIONALES = TABLAS_OTRO
 
 
 class PagoNoCargable(NoCargable):
@@ -255,9 +275,9 @@ def _validar_descripcion_otro(m: dict, ref: Referencias) -> str:
     """La descripción del otro medio se escribe tal cual: no se recorta ni se limpia, si no cabe se rechaza."""
     d = m.get("descripcion")
     largo = ref.largos.get(LARGO_DESCRIPCION_OTRO) or LARGO_DESCRIPCION_OTRO_DEFECTO
-    if not isinstance(d, str) or d != d.strip() or not 1 <= len(d) <= largo or any(unicodedata.category(c) == "Cc" for c in d):
+    if not isinstance(d, str) or d != d.strip() or not 1 <= len(d) <= largo or any(unicodedata.category(c) in ("Cc", "Cf") for c in d):
         raise NoCargable("descripcion_otro", f"La descripción del otro medio tiene que ser un texto de 1 a {largo} caracteres, "
-                                             "sin espacios en los bordes ni caracteres de control.")
+                                             "sin espacios en los bordes ni caracteres de control o de formato.")
     return d
 
 
@@ -307,7 +327,7 @@ def _validar_medios(p: dict, ref: Referencias) -> tuple[float, list[tuple[str, f
     return importe, salida
 
 
-def _referencia(p: dict) -> tuple[str, int, int] | None:
+def referencia_de(p: dict) -> tuple[str, int, int] | None:
     """La `referencia` de la propuesta (tipo, punto de venta, número) o None si no la trae; si viene mal, `referencia`."""
     r = p.get("referencia")
     if r is None:
@@ -333,14 +353,15 @@ def _fecha_de_la_propuesta(p: dict) -> date | None:
     return None
 
 
-def _buscar_duplicado_otro(propuesta: dict, ref: Referencias) -> dict | None:
+def _buscar_duplicado_otro(propuesta: dict, ref: Referencias, ahora: datetime | None = None) -> dict | None:
     """El otro medio parecido más reciente del proveedor: una descripción que nombra el mismo pv-nro de la referencia en los
     últimos 180 días (otro punto de venta con el mismo número no cuenta), o el mismo importe (a menos de $1) con otro medio
-    a ±30 días. Devuelve {id, nro, fecha, importe, motivo} o None."""
+    a ±60 días de la fecha del pago o cargado (`fec_carga_pago`) en los últimos 60 días respecto de `ahora`.
+    Devuelve {id, nro, fecha, importe, motivo} o None."""
     fecha, importe = _fecha_de_la_propuesta(propuesta), _importe_valido(propuesta.get("importe"))
     if fecha is None or importe is None:
         return None
-    r = _referencia(propuesta)
+    r = referencia_de(propuesta)
     encontrados = []
     for e in ref.otros_medios_recientes:
         f, imp = _dia(e.get("fecha")), _numero(e.get("importe"))
@@ -349,7 +370,10 @@ def _buscar_duplicado_otro(propuesta: dict, ref: Referencias) -> dict | None:
         dias = abs((f - fecha).days)
         por_numero = r is not None and dias <= DIAS_DUPLICADO_OTRO_DESCRIPCION \
             and (r[1], r[2]) in _numeros_de_la_descripcion(e.get("descripcion"))
-        por_importe = imp is not None and abs(imp - importe) <= TOLERANCIA_DUPLICADO + 1e-9 and dias <= DIAS_DUPLICADO_OTRO_IMPORTE
+        carga = _dia(e.get("carga"))
+        reciente = ahora is not None and carga is not None and 0 <= (ahora.date() - carga).days <= DIAS_DUPLICADO_OTRO_CARGA
+        por_importe = imp is not None and abs(imp - importe) <= TOLERANCIA_DUPLICADO + 1e-9 \
+            and (dias <= DIAS_DUPLICADO_OTRO_IMPORTE or reciente)
         if por_numero or por_importe:
             encontrados.append({"id": e.get("id"), "nro": e.get("nro"), "fecha": f.isoformat(),
                                 "importe": None if imp is None else r2(imp), "motivo": "numero" if por_numero else "importe"})
@@ -430,10 +454,17 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
     con_otro = medios[0][0] == "otro"
     if con_otro:
         imp_p = p.get("imputacion")
-        if not isinstance(imp_p, dict) or imp_p.get("modo") == "comprobante" or imp_p.get("origen_compra") is not None:
+        if not isinstance(imp_p, dict) or imp_p.get("modo") == "comprobante" or imp_p.get("origen_compra") is not None \
+                or imp_p.get("comprobante_id") is not None:
             raise NoCargable("imputacion_otro", "Un pago con otro medio se imputa siempre de forma automática: no a un "
                                                 "comprobante ni a una compra.")
-        _referencia(p)
+        referencia = referencia_de(p)
+        if referencia is None:
+            raise NoCargable("referencia", "Un pago con otro medio tiene que traer la referencia (nota de crédito o recibo, "
+                                           "punto de venta y número).")
+        if referencia[0] == "nota_credito" and (referencia[1], referencia[2]) not in _numeros_de_la_descripcion(medios[0][2]):
+            raise NoCargable("descripcion_otro", "La descripción de una nota de crédito tiene que nombrar su punto de venta y "
+                                                 "número (por ejemplo «NC 9-990»).")
     if total_pesos is not None and (_numero(total_pesos) is None or r2(_numero(total_pesos)) != importe):
         raise NoCargable("importe", "El total de la carga no coincide con el importe del pago.")
 
@@ -470,7 +501,7 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
     modo, imputado_filas = _imputar(p, importe, ref, dependencia)
     avisos: list[str] = []
 
-    duplicado = (_buscar_duplicado_otro(p, ref) if con_otro else None) or _buscar_duplicado(importe, fecha, ref)
+    duplicado = (_buscar_duplicado_otro(p, ref, ahora) if con_otro else None) or _buscar_duplicado(importe, fecha, ref)
     if duplicado is not None:
         if p.get("confirmar_duplicado") is not True:
             raise PagoNoCargable(

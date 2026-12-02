@@ -251,7 +251,7 @@ class FlujoDePago(_Flujo):
         self.assertEqual(r["imputaciones"], [{"comprobante_id": 9001, "importe": 121000.0}])
         self.assertEqual((r["a_favor"], r["duplicado_de"]), (0.0, None))
         self.assertEqual(r["escrito"]["huella"], "h")
-        self.assertEqual(m["estructura"].call_args.args[1:], (gp.COLUMNAS, gp.TIPOS))
+        self.assertEqual(m["estructura"].call_args.args[1:], (gp.COLUMNAS_BASE, gp.TIPOS_BASE))   # sin otro medio no se exigen sus tablas
         sentencias = [c.args[0] for c in con.cursor.return_value.execute.call_args_list]
         self.assertEqual(sentencias, [ge.LOCK_TABLAS_PAGO])
         self.assertEqual(ge.LOCK_TABLAS_PAGO, "LOCK TABLE pagos, asientos_contables, pagos_en_comprobantes_compras, comprobantes_compras "
@@ -342,7 +342,7 @@ class FlujoDePago(_Flujo):
 
     def test_la_estructura_de_pagos_rota_frena_los_pagos_y_no_las_compras_ni_los_movimientos(self):
         def estructura(cur, columnas=None, tipos=None):
-            if columnas is gp.COLUMNAS:
+            if columnas is gp.COLUMNAS_BASE:
                 raise ge.ErrorEstructura("cambió pagos")
             return {}
         r, con, m = self.correr(False, extra=[mock.patch.object(ge, "verificar_estructura", side_effect=estructura)])
@@ -881,7 +881,7 @@ class DeshacerPago(tge.Base):
         with mock.patch.object(ge, "verificar_estructura", side_effect=ge.ErrorEstructura("cambió pagos")) as v:
             r = self.deshacer(True)
         self.assertEqual((r["estado"], r["codigo"]), ("error", "estructura"))
-        self.assertEqual(v.call_args.args[1:], (gp.COLUMNAS, gp.TIPOS))
+        self.assertEqual(v.call_args.args[1:], (gp.COLUMNAS_BASE, gp.TIPOS_BASE))
 
 
 class DeshacerCompraConPagoImputado(tge.Base):
@@ -1047,7 +1047,8 @@ class ColaConPagos(tge.Base):
 
 class EstructuraDePagos(tge.Base):
     def filas(self, columnas, tipos):
-        return [(t, c, None, tipos[t].get(c, "integer")) for t, cols in columnas.items() for c in cols]
+        pri = lambda x: x[0] if isinstance(x, tuple) else x  # noqa: E731
+        return [(t, c, None, pri(tipos[t].get(c, "integer"))) for t, cols in columnas.items() for c in cols]
 
     def cursor(self, filas):
         class Cur(tge.CursorFalso):
@@ -1079,7 +1080,7 @@ class EstructuraDePagos(tge.Base):
 
     def test_comprobar_estructura_incluye_las_tablas_de_pagos(self):
         def estructura(cur, columnas=None, tipos=None):
-            if columnas is gp.COLUMNAS:
+            if columnas is gp.COLUMNAS_BASE:
                 raise ge.ErrorEstructura("falta pagos")
             return {}
         with mock.patch.object(ge, "conectar_garro", return_value=mock.MagicMock()), \
@@ -1098,7 +1099,8 @@ class EstructuraDePagos(tge.Base):
                 mock.patch.object(ge, "leer_referencias_pago", return_value=rp):
             r = ge.comprobar_estructura({})
         self.assertEqual(r["ordenes_de_pago"], {"caja": True, "cuenta_bancaria": True, "cuenta_contable_del_banco_confirmada": True,
-                                                "cuentas_de_configuracion": True, "cuenta_otro": True, "proximo_numero": 102101})
+                                                "cuentas_de_configuracion": True, "cuenta_otro": True, "estructura_otro_medio": True,
+                                                "proximo_numero": 102101})
         with mock.patch.object(ge, "conectar_garro", return_value=mock.MagicMock()), \
                 mock.patch.object(ge, "verificar_estructura", return_value={}), \
                 mock.patch.object(ge, "leer_referencias", return_value=ref_c), \
@@ -1167,9 +1169,14 @@ class PagoConOtroMedioEnElEscritor(tge.Base):
         self.falla(plan, e, **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(82, 81), (99, 98)]})
         self.falla(plan, e, **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": []})            # el propio ya no está
         self.falla(plan, e, **{"FROM cheques_en_pagos WHERE": [(1,)]})                              # lo ajeno que cuenta la consulta
+        # un pago sin otro medio no lee la tabla (un desfase de ella no lo frena), pero el conteo igual ve un otro medio ajeno
         efectivo = plan_de()
-        self.falla(efectivo, escrito_pago(efectivo), **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(82, 81)]})
-        self.falla(plan_de(), escrito_pago(plan_de()), **{"FROM cheques_en_pagos WHERE": [(1,)]})
+        cur = tge.CursorGuion(guion_pago(efectivo, escrito_pago(efectivo)))
+        ge.verificar_pago(cur, efectivo, escrito_pago(efectivo))
+        self.assertFalse(any("id_otro_medio_de_pago_en_pago, fk_id_otro_medio_de_pago" in c[0] for c in cur.consultas))
+        _, params = next(c for c in cur.consultas if "FROM cheques_en_pagos WHERE" in c[0])
+        self.assertEqual(params, (900, 900, [0], 900, 900))
+        self.falla(efectivo, escrito_pago(efectivo), **{"FROM cheques_en_pagos WHERE": [(1,)]})
 
     def test_la_descripcion_releida_tiene_que_ser_la_del_plan_y_cada_columna_cuenta(self):
         plan = plan_nc()
@@ -1374,13 +1381,16 @@ class ReferenciasDeUnPagoConOtroMedio(tge.Base):
         self.assertFalse(any("fk_id_plan_de_cuenta_otro FROM" in c[0] for c in cur.consultas))
 
     def test_lee_los_otros_medios_del_proveedor_de_180_dias_atras_a_30_adelante(self):
-        fila = (1700, 102050, datetime(2026, 11, 20, 9, 0), "NC 9-990", 5000.0)
-        ref, cur = self.leer(nc(), cur=self.cursor(**{"JOIN otro_medio_de_pago_en_pagos AS op": [fila, (1701, 5, datetime(2026, 11, 21), None, None)]}))
+        fila = (1700, 102050, datetime(2026, 11, 20, 9, 0), "NC 9-990", 5000.0, datetime(2026, 11, 25, 9, 0))
+        ref, cur = self.leer(nc(), cur=self.cursor(**{"JOIN otro_medio_de_pago_en_pagos AS op": [fila, (1701, 5, datetime(2026, 11, 21), None, None, None)]}))
         self.assertEqual(ref.otros_medios_recientes, [
-            {"id": 1700, "nro": 102050, "fecha": datetime(2026, 11, 20, 9, 0), "descripcion": "NC 9-990", "importe": 5000.0},
-            {"id": 1701, "nro": 5, "fecha": datetime(2026, 11, 21), "descripcion": None, "importe": None}])
+            {"id": 1700, "nro": 102050, "fecha": datetime(2026, 11, 20, 9, 0), "descripcion": "NC 9-990", "importe": 5000.0,
+             "carga": datetime(2026, 11, 25, 9, 0)},
+            {"id": 1701, "nro": 5, "fecha": datetime(2026, 11, 21), "descripcion": None, "importe": None, "carga": None}])
         sql, params = next(c for c in cur.consultas if "JOIN otro_medio_de_pago_en_pagos AS op" in c[0])
-        self.assertEqual(params, (500, date(2026, 6, 3), date(2026, 12, 30)))
+        # 180 días antes de la fecha del pago, 60 después, y lo cargado en los últimos 60 días respecto de hoy
+        self.assertEqual(params, (500, date(2026, 6, 3), date(2027, 1, 29), datetime(2026, 10, 1, 16, 5, 9, 654321)))
+        self.assertIn("p.fec_carga_pago >= %s", sql)
 
     def test_sin_otro_medio_no_lee_nada_de_notas_ni_de_otros_medios(self):
         _, cur = self.leer(propuesta())
@@ -1392,7 +1402,8 @@ class ReferenciasDeUnPagoConOtroMedio(tge.Base):
         ref, cur = self.leer(nc(), cur=self.cursor(**{"NOT EXISTS (SELECT 1 FROM notas_creditos_compras_en_pagos": filas}))
         self.assertEqual([(c["id"], c["saldo"]) for c in ref.nc_pendientes], [(77, 4000.0), (78, 0.0)])
         sql, params = next(c for c in cur.consultas if "NOT EXISTS" in c[0])
-        self.assertEqual(params, (500, [2, 4, 14]))
+        self.assertEqual(params, (500, [2, 4, 14], datetime(2026, 10, 1, 16, 5, 9, 654321)))    # solo las de los últimos 60 días
+        self.assertIn("c.fec_comprobante_compra >= %s", sql)
         for texto in ("genera_cta_cte IS TRUE", "estado_comprobante_compra = 'activo'", "pagos_en_comprobantes_compras",
                       "notas_creditos_compras_en_pagos AS n WHERE n.fk_id_comprobante_compra = c.id_comprobante_compra"):
             self.assertIn(texto, sql)
@@ -1408,7 +1419,7 @@ class ReferenciasDeUnPagoConOtroMedio(tge.Base):
         ref, cur = self.leer(nc(), cur=self.cursor(**{"FROM comprobantes_compras WHERE fk_id_proveedor": [(88, 2, 9, 990)]}))
         self.assertEqual(ref.nc_cargada, {"id": 88, "tipo": 2, "suc": 9, "nro": 990})
         sql, params = next(c for c in cur.consultas if "FROM comprobantes_compras WHERE fk_id_proveedor" in c[0])
-        self.assertEqual(params, (500, [2, 4], 9, 990))
+        self.assertEqual(params, (500, [2, 4, 14], 9, 990))      # los tres tipos de NC, activa o no (una anulada también frena)
         e = rechaza_con(self, nc(), ref)
         self.assertEqual(e.codigo, "nc_ya_cargada_como_comprobante")
 
@@ -1426,6 +1437,101 @@ def rechaza_con(test, p, ref):
     with test.assertRaises(gc.NoCargable) as cm:
         gp.planificar(p, ref, AHORA)
     return cm.exception
+
+
+class EstructuraDeOtroMedio(tge.Base):
+    """Las tablas de otro medio solo se exigen cuando el pago las usa."""
+    filas = EstructuraDePagos.filas
+    cursor = EstructuraDePagos.cursor
+
+    def test_sin_las_tablas_de_otro_medio_pasa_la_receta_base_y_falla_la_completa(self):
+        sin = [f for f in self.filas(gp.COLUMNAS, gp.TIPOS) if f[0] not in gp.TABLAS_OTRO]
+        ge.verificar_estructura(self.cursor(sin), gp.COLUMNAS_BASE, gp.TIPOS_BASE)
+        with self.assertRaises(ge.ErrorEstructura) as cm:
+            ge.verificar_estructura(self.cursor(sin), gp.COLUMNAS, gp.TIPOS)
+        self.assertIn("otro_medio_de_pago: la tabla no existe", str(cm.exception))
+        self.assertEqual(gp.estructura_de(False), (gp.COLUMNAS_BASE, gp.TIPOS_BASE))
+        self.assertEqual(gp.estructura_de(True), (gp.COLUMNAS, gp.TIPOS))
+        self.assertTrue(set(gp.TABLAS_OTRO).isdisjoint(gp.COLUMNAS_BASE))
+
+    def test_un_desfase_de_las_tablas_de_otro_medio_no_toca_la_base(self):
+        todas = [f for f in self.filas(gp.COLUMNAS, gp.TIPOS) if f[1] != "fk_id_caja" or f[0] != "otro_medio_de_pago_en_pagos"]
+        ge.verificar_estructura(self.cursor([f for f in todas if f[0] in gp.COLUMNAS_BASE]), gp.COLUMNAS_BASE, gp.TIPOS_BASE)
+        with self.assertRaises(ge.ErrorEstructura):
+            ge.verificar_estructura(self.cursor([f for f in todas if f[0] in gp.COLUMNAS_OTRO]), gp.COLUMNAS_OTRO, gp.TIPOS_OTRO)
+
+    def test_la_descripcion_acepta_varchar_o_text_y_rechaza_otro_tipo(self):
+        filas = self.filas(gp.COLUMNAS, gp.TIPOS)
+        for tipo, ok in (("character varying", True), ("text", True), ("integer", False)):
+            cambiadas = [(t, c, l, tipo if c == "des_otro_medio_de_pago" else d) for t, c, l, d in filas]
+            with self.subTest(tipo=tipo):
+                if ok:
+                    ge.verificar_estructura(self.cursor(cambiadas), gp.COLUMNAS, gp.TIPOS)
+                else:
+                    with self.assertRaises(ge.ErrorEstructura) as cm:
+                        ge.verificar_estructura(self.cursor(cambiadas), gp.COLUMNAS, gp.TIPOS)
+                    self.assertIn("des_otro_medio_de_pago: es integer y se esperaba character varying o text", str(cm.exception))
+
+    def test_comprobar_estructura_informa_el_desfase_de_otro_medio_sin_frenar(self):
+        def estructura(cur, columnas=None, tipos=None):
+            if columnas is gp.COLUMNAS_OTRO:
+                raise ge.ErrorEstructura("cambió otro medio")
+            return {}
+        with mock.patch.object(ge, "conectar_garro", return_value=mock.MagicMock()), \
+                mock.patch.object(ge, "verificar_estructura", side_effect=estructura), \
+                mock.patch.object(ge, "leer_referencias", return_value=tge.ref_base()), \
+                mock.patch.object(ge, "leer_referencias_movimiento", return_value=tge.ref_mov()), \
+                mock.patch.object(ge, "leer_referencias_pago", return_value=ref_base()):
+            r = ge.comprobar_estructura({})
+        self.assertEqual((r["estructura"], r["ordenes_de_pago"]["estructura_otro_medio"]), ("OK", False))
+
+
+class EstructuraSegunElMedio(_Flujo):
+    def test_un_pago_con_otro_medio_exige_las_tablas_nuevas_y_uno_sin_otro_no(self):
+        _, _, m = self.correr(True, carga=self.carga(nc()))
+        self.assertEqual(m["estructura"].call_args.args[1:], (gp.COLUMNAS, gp.TIPOS))
+        _, _, m = self.correr(True, carga=self.carga(mixto()))
+        self.assertEqual(m["estructura"].call_args.args[1:], (gp.COLUMNAS_BASE, gp.TIPOS_BASE))
+
+    def test_la_estructura_de_otro_medio_rota_frena_la_nota_y_no_el_efectivo(self):
+        def estructura(cur, columnas=None, tipos=None):
+            if columnas is gp.COLUMNAS:
+                raise ge.ErrorEstructura("cambió otro medio")
+            return {}
+        r, _, m = self.correr(False, carga=self.carga(nc()), extra=[mock.patch.object(ge, "verificar_estructura", side_effect=estructura)])
+        self.assertEqual((r["estado"], r["codigo"]), ("error", "estructura"))
+        m["escribir"].assert_not_called()
+        r, _, _ = self.correr(False, extra=[mock.patch.object(ge, "verificar_estructura", side_effect=estructura)])
+        self.assertEqual(r["estado"], "cargada")
+
+    def test_lleva_otro(self):
+        self.assertTrue(ge.lleva_otro(nc()))
+        for p in (propuesta(), mixto(), {}, None, {"medios": "otro"}, {"medios": ["otro"]}):
+            self.assertFalse(ge.lleva_otro(p))
+
+
+class DeshacerSegunElMedio(tge.Base):
+    CFG, COPIA = DeshacerPago.CFG, DeshacerPago.COPIA
+    preparar = DeshacerPago.preparar
+    deshacer = DeshacerPago.deshacer
+
+    def test_deshacer_un_pago_de_la_v1_11_no_exige_ni_lee_las_tablas_de_otro_medio(self):
+        _, cur, mocks = self.preparar()
+        r = self.deshacer(False)
+        self.assertEqual(r["estado"], "sin_confirmar")
+        self.assertEqual(mocks[1].call_args.args[1:], (gp.COLUMNAS_BASE, gp.TIPOS_BASE))
+        self.assertFalse(any("id_otro_medio_de_pago_en_pago, fk_id_otro_medio_de_pago" in c[0] for c in cur.consultas))
+
+    def test_deshacer_una_nota_exige_las_tablas_nuevas(self):
+        _, _, mocks = self.preparar(plan=plan_nc())
+        r = self.deshacer(False)
+        self.assertEqual(r["estado"], "sin_confirmar")
+        self.assertEqual(mocks[1].call_args.args[1:], (gp.COLUMNAS, gp.TIPOS))
+
+
+def test_la_referencia_es_publica():
+    assert gp.referencia_de(nc()) == ("nota_credito", 9, 990)
+    assert gp.referencia_de(propuesta()) is None
 
 
 if __name__ == "__main__":

@@ -118,10 +118,9 @@ def comparar(humano: dict, bot: dict) -> dict:
         reglas = []
         reglas.append(("pagos", "fec_carga_pago >= fec_pago", pago["fec_carga_pago"] >= pago["fec_pago"]))
         for medio in medios_h:
-            vinculo = p["filas"][VINCULOS[medio]][0]
-            reglas.append((VINCULOS[medio], f"fk_id_caja == {gp.CAJA}", vinculo["fk_id_caja"] == gp.CAJA))
             fila = p["filas"][MEDIOS[medio]][0]
             if medio == "otro":
+                reglas.append((VINCULOS[medio], f"fk_id_caja == {gp.CAJA}", p["filas"][VINCULOS[medio]][0]["fk_id_caja"] == gp.CAJA))
                 d = fila["des_otro_medio_de_pago"]
                 reglas.append(("otro_medio_de_pago", "descripción de 1 a 200 caracteres, sin espacios en los bordes",
                                isinstance(d, str) and d == d.strip() and 1 <= len(d) <= 200))

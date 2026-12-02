@@ -64,9 +64,7 @@ class Comparar(unittest.TestCase):
                     valor + 1 if isinstance(valor, (int, float)) else str(valor) + "x"
                 r = cp.comparar(humano, bot)
                 with self.subTest(tabla=tabla, columna=columna):
-                    # La caja del vínculo además tiene su propia regla de forma (tiene que ser la 1).
-                    esperadas = 2 if columna == "fk_id_caja" and tabla in cp.VINCULOS.values() else 1
-                    self.assertEqual(r["inesperadas"], esperadas, [l for l in r["lineas"] if l[4] != "IGUAL"])
+                    self.assertEqual(r["inesperadas"], 1, [l for l in r["lineas"] if l[4] != "IGUAL"])
                     self.assertTrue(any(l[:2] == (tabla, columna) and l[4] == "DISTINTA" for l in r["lineas"]))
 
     def test_los_movimientos_del_asiento_tienen_que_ser_del_mismo_lado_y_cuenta(self):
@@ -146,12 +144,13 @@ class Comparar(unittest.TestCase):
 
 
 class CompararOtroMedio(unittest.TestCase):
-    def nc(self, base_id, descripcion="NC 9-990", **ref):
-        p = propuesta(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": descripcion}], imputacion={"modo": "automatica"})
+    def nc(self, base_id, descripcion="NC 9-990", tipo="nota_credito", **ref):
+        p = propuesta(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": descripcion}], imputacion={"modo": "automatica"},
+                      referencia={"tipo": tipo, "punto_venta": 9, "numero": 990})
         return leido(plan_de(p, **ref), base_id, operario=7)
 
     def test_la_nota_del_bot_contra_la_de_una_persona_con_otra_descripcion_no_es_una_diferencia(self):
-        humano = self.nc(110, descripcion="NOTA DE CREDITO")
+        humano = self.nc(110, descripcion="NOTA DE CREDITO", tipo="recibo")   # así la cargan las personas
         r = cp.comparar(humano, self.nc(600))
         self.assertEqual((r["problemas"], r["inesperadas"]), ([], 0), [l for l in r["lineas"] if l[4] == "DISTINTA"])
         estados = {(t, c): e for t, c, _, _, e in r["lineas"]}
@@ -173,6 +172,13 @@ class CompararOtroMedio(unittest.TestCase):
             cambiar(bot)
             with self.subTest(nombre):
                 self.assertGreaterEqual(cp.comparar(humano, bot)["inesperadas"], 1)
+
+    def test_la_regla_de_la_caja_es_solo_del_otro_medio(self):
+        humano, bot = leido(plan_de(), 110), leido(plan_de(), 600)
+        bot["filas"]["efectivo_medio_de_pago_en_pagos"][0]["fk_id_caja"] = 2
+        r = cp.comparar(humano, bot)
+        self.assertEqual(r["inesperadas"], 1)     # la diferencia de columna, sin una segunda regla de forma
+        self.assertFalse(any("fk_id_caja == 1" in l[1] for l in r["lineas"]))
 
     def test_no_se_compara_una_nota_con_un_pago_en_efectivo(self):
         r = cp.comparar(leido(plan_de(), 110), self.nc(600))

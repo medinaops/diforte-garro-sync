@@ -180,7 +180,10 @@ def verificar_estructura(cur, columnas: dict | None = None, tipos: dict | None =
         reales[tabla].add(columna)
         largos[f"{tabla}.{columna}"] = largo
         esperado = tipos.get(tabla, {}).get(columna)
-        if esperado is not None and tipo != esperado:
+        if isinstance(esperado, tuple):
+            if tipo not in esperado:
+                problemas.append(f"{tabla}.{columna}: es {tipo} y se esperaba {' o '.join(esperado)}")
+        elif esperado is not None and tipo != esperado:
             problemas.append(f"{tabla}.{columna}: es {tipo} y se esperaba {esperado}")
     for tabla, esperadas in columnas.items():
         if not reales[tabla]:
@@ -742,21 +745,24 @@ _OTROS_MEDIOS_DEL_PAGO = """
 CLAVE_DEL_MEDIO = {"efectivo": "fk_id_efectivo_medio_de_pago", "transferencia": "fk_id_movimiento_cuenta_bancaria",
                    "otro": "fk_id_otro_medio_de_pago"}
 _OTROS_MEDIOS_DEL_PROVEEDOR = """
-    SELECT p.id_pago, p.nro_pago, p.fec_pago, o.des_otro_medio_de_pago, o.imp_otro_medio_de_pago
+    SELECT p.id_pago, p.nro_pago, p.fec_pago, o.des_otro_medio_de_pago, o.imp_otro_medio_de_pago, p.fec_carga_pago
     FROM pagos AS p
     JOIN otro_medio_de_pago_en_pagos AS op ON op.fk_id_pago = p.id_pago
     JOIN otro_medio_de_pago AS o ON o.id_otro_medio_de_pago = op.fk_id_otro_medio_de_pago
-    WHERE p.fk_id_proveedor = %s AND p.fec_pago::date BETWEEN %s AND %s ORDER BY 1"""
+    WHERE p.fk_id_proveedor = %s AND (p.fec_pago::date BETWEEN %s AND %s OR p.fec_carga_pago >= %s) ORDER BY 1"""
 # Notas de crédito cargadas como comprobante cuyo saldo sigue sin aplicar: total menos lo imputado en pagos (el criterio
 # de los candidatos de la automática) y sin ninguna fila en notas_creditos_compras_en_pagos (así las aplica el programa).
 _NC_SIN_APLICAR = _COMPROBANTES_CON_SALDO + """ AND c.fk_id_tipo_comprobante_compra = ANY(%s)
+    AND c.fec_comprobante_compra >= %s
     AND NOT EXISTS (SELECT 1 FROM notas_creditos_compras_en_pagos AS n WHERE n.fk_id_comprobante_compra = c.id_comprobante_compra)
     ORDER BY 1"""
 _NC_YA_CARGADA = """
     SELECT id_comprobante_compra, fk_id_tipo_comprobante_compra, nro_suc_comprobante_compra, nro_comprobante_compra
     FROM comprobantes_compras WHERE fk_id_proveedor = %s AND fk_id_tipo_comprobante_compra = ANY(%s)
       AND nro_suc_comprobante_compra = %s AND nro_comprobante_compra = %s ORDER BY 1"""
-TIPOS_NC_REFERENCIA = (2, 4)
+# La NC de la referencia ya cargada como comprobante: los mismos tipos de nota de crédito que en el resto del código, activa
+# o no (una anulada que coincida también frena: es el lado seguro).
+TIPOS_NC_REFERENCIA = gp.TIPOS_NOTA_DE_CREDITO
 DIAS_OTROS_MEDIOS = 180
 
 
@@ -780,6 +786,12 @@ def objetivo_virtual(propuesta: dict, dep: dict) -> dict | None:
     imp = propuesta.get("imputacion") if isinstance(propuesta.get("imputacion"), dict) else {}
     cid = gc._entero(imp.get("comprobante_id"))
     return {"id": cid if cid is not None else 0, "total": gc.r2(total), "saldo": gc.r2(total)}
+
+
+def lleva_otro(propuesta) -> bool:
+    """Si la propuesta trae un medio «otro» (solo ahí se exigen las tablas de otro medio)."""
+    medios = propuesta.get("medios") if isinstance(propuesta, dict) else None
+    return isinstance(medios, list) and any(isinstance(m, dict) and m.get("medio") == "otro" for m in medios)
 
 
 def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], largos: dict[str, int | None],
@@ -849,7 +861,7 @@ def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], 
         siguiente_grupo = cur.fetchone()[0]
 
     objetivo, candidatos, parecidos, otros_medios, nc_pendientes, nc_cargada = None, [], [], [], [], None
-    con_otro = any(isinstance(m, dict) and m.get("medio") == "otro" for m in medios)
+    con_otro = lleva_otro(p)
     if proveedor is not None:
         modo = (p.get("imputacion") or {}).get("modo") if isinstance(p.get("imputacion"), dict) else None
         if modo == "automatica":
@@ -876,17 +888,18 @@ def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], 
         if con_otro:
             if fecha is not None:
                 cur.execute(_OTROS_MEDIOS_DEL_PROVEEDOR, (pid, fecha - timedelta(days=DIAS_OTROS_MEDIOS),
-                                                         fecha + timedelta(days=gp.DIAS_DUPLICADO_OTRO_IMPORTE)))
+                                                         fecha + timedelta(days=gp.DIAS_DUPLICADO_OTRO_IMPORTE),
+                                                         ahora - timedelta(days=gp.DIAS_DUPLICADO_OTRO_CARGA)))
                 otros_medios = [{"id": r[0], "nro": r[1], "fecha": r[2], "descripcion": r[3],
-                                 "importe": None if r[4] is None else float(r[4])} for r in cur.fetchall()]
+                                 "importe": None if r[4] is None else float(r[4]), "carga": r[5]} for r in cur.fetchall()]
             cur.execute("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                         "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = 'notas_creditos_compras_en_pagos'")
             if cur.fetchone() is None:
                 raise ErrorEstructura("La base del programa no coincide con la receta: falta la tabla notas_creditos_compras_en_pagos.")
-            cur.execute(_NC_SIN_APLICAR, (pid, list(gp.TIPOS_NOTA_DE_CREDITO)))
+            cur.execute(_NC_SIN_APLICAR, (pid, list(gp.TIPOS_NOTA_DE_CREDITO), ahora - timedelta(days=gp.DIAS_NC_PENDIENTE)))
             nc_pendientes = [_comprobante_con_saldo(r) for r in cur.fetchall()]
             try:
-                ref_nota = gp._referencia(p)
+                ref_nota = gp.referencia_de(p)
             except gc.NoCargable:
                 ref_nota = None   # una referencia mal armada la rechaza el planificador
             if ref_nota is not None and ref_nota[0] == "nota_credito":
@@ -925,8 +938,10 @@ def escribir_pago(cur, plan: gp.Plan) -> dict:
     return escrito
 
 
-def _ids_hijos_pago(cur, pago_id: int) -> dict[str, list[int]]:
-    """Lo que HOY cuelga de la orden de pago, con las mismas claves que `escrito` (listas ordenadas)."""
+def _ids_hijos_pago(cur, pago_id: int, con_otro: bool = True) -> dict[str, list[int]]:
+    """Lo que HOY cuelga de la orden de pago, con las mismas claves que `escrito` (listas ordenadas). Las tablas de otro
+    medio solo se leen si el pago las usa (`con_otro`); un otro medio ajeno lo frenan igual el conteo de `verificar_pago` y
+    las filas colgadas del deshacer."""
     def ids(sql: str, *params) -> list[int]:
         cur.execute(sql, params)
         return sorted(r[0] for r in cur.fetchall())
@@ -937,9 +952,11 @@ def _ids_hijos_pago(cur, pago_id: int) -> dict[str, list[int]]:
     cur.execute("""SELECT id_movimiento_cuenta_bancaria_en_pago, fk_id_movimiento_cuenta_bancaria
                    FROM movimientos_cuenta_bancaria_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
     banco = cur.fetchall()
-    cur.execute("""SELECT id_otro_medio_de_pago_en_pago, fk_id_otro_medio_de_pago
-                   FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
-    otro = cur.fetchall()
+    otro = []
+    if con_otro:
+        cur.execute("""SELECT id_otro_medio_de_pago_en_pago, fk_id_otro_medio_de_pago
+                       FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
+        otro = cur.fetchall()
     asientos = ids("SELECT id_asiento_contable FROM asientos_contables WHERE fk_id_pago = %s", pago_id)
     return {
         "pagos": ids("SELECT id_pago FROM pagos WHERE id_pago = %s", pago_id),
@@ -976,7 +993,7 @@ def verificar_pago(cur, plan: gp.Plan, escrito: dict) -> None:
     plan (con los importes en centavos), el asiento movimiento por movimiento, las imputaciones y que no haya ninguna
     otra fila colgada del pago ni un número repetido. Si no: excepción → ROLLBACK."""
     pid = escrito["pagos"][0]
-    hijos = _ids_hijos_pago(cur, pid)
+    hijos = _ids_hijos_pago(cur, pid, any(m["medio"] == "otro" for m in plan.medios))
     for tabla in gp.TABLAS_ESCRITO:
         if hijos[tabla] != sorted(escrito[tabla]):
             raise AssertionError(f"Lo escrito en {tabla} no coincide con lo que quedó en la base.")
@@ -1396,7 +1413,7 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
         con = conectar_garro(cfg, solo_lectura=en_seco, base=base)
         cur = con.cursor()
         if pago:
-            largos = verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+            largos = verificar_estructura(cur, *gp.estructura_de(lleva_otro(propuesta)))
             if not en_seco:
                 cur.execute(LOCK_TABLAS_PAGO)
             ref_pago = leer_referencias_pago(cur, propuesta, ahora, cfg, largos, dep)
@@ -1854,7 +1871,7 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         con = conectar_garro(cfg, solo_lectura=not confirmar, base=copia)
         cur = con.cursor()
         if pago:
-            verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+            verificar_estructura(cur, *gp.estructura_de(bool(escrito["otro_medio_de_pago"] or escrito["otro_medio_de_pago_en_pagos"])))
             if confirmar:
                 cur.execute(LOCK_TABLAS_PAGO)
                 # Las filas quedan tomadas hasta el COMMIT: nadie las edita ni las usa entre la comparación y el borrado.
@@ -1897,7 +1914,7 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
             raise ErrorDeshacer("no_activo", f"{etiqueta} no está activo.")
         if len(operarios) != 1 or fila[-1] != operarios[0][0]:
             raise ErrorDeshacer("no_es_del_bot", f"{etiqueta} no lo cargó el usuario del bot.")
-        hijos = _ids_hijos_pago(cur, cid) if pago else _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos(cur, cid)
+        hijos = _ids_hijos_pago(cur, cid, bool(escrito["otro_medio_de_pago"] or escrito["otro_medio_de_pago_en_pagos"])) if pago else _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos(cur, cid)
         for tabla in tablas:
             if hijos[tabla] != escrito[tabla]:
                 raise ErrorDeshacer("modificado", f"{etiqueta} fue modificado en el programa "
@@ -1980,9 +1997,15 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
         except ErrorEstructura as e:
             problemas.append(f"Movimientos de fondos: {e}")
         try:
-            largos_pago = verificar_estructura(cur, gp.COLUMNAS, gp.TIPOS)
+            largos_pago = verificar_estructura(cur, gp.COLUMNAS_BASE, gp.TIPOS_BASE)
         except ErrorEstructura as e:
             problemas.append(f"Órdenes de pago: {e}")
+        # Las tablas de otro medio se informan aparte: un desfase no frena efectivo ni transferencia.
+        try:
+            verificar_estructura(cur, gp.COLUMNAS_OTRO, gp.TIPOS_OTRO)
+            estructura_otro = True
+        except ErrorEstructura:
+            estructura_otro = False
         if problemas:
             raise ErrorEstructura(" | ".join(problemas))
         ref = leer_referencias(cur, {}, datetime.now(), cfg, largos)
@@ -2011,7 +2034,7 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
                 "cuenta_contable_del_banco_confirmada": rp.cuenta_bancaria is not None
                 and rp.cuenta_bancaria.get("plan") in gp.PLANES_BANCO_CONFIRMADOS,
                 "cuentas_de_configuracion": (rp.cuenta_proveedores, rp.cuenta_efectivo) == (gp.CUENTA_PROVEEDORES, gp.CUENTA_EFECTIVO),
-                "cuenta_otro": rp.cuenta_otro == gp.CUENTA_OTRO,
+                "cuenta_otro": rp.cuenta_otro == gp.CUENTA_OTRO, "estructura_otro_medio": estructura_otro,
                 "proximo_numero": rp.siguiente_nro_pago}}
 
 

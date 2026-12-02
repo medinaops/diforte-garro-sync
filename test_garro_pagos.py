@@ -471,8 +471,10 @@ class PagoConOtroMedio(unittest.TestCase):
 
     def test_descripcion_invalida(self):
         def con(d, **extra):
-            return nc(medios=[{"medio": "otro", "importe": 121000.0, **({"descripcion": d} if d is not None else {}), **extra}])
-        for d in (None, "", " ", " NC 9-990", "NC 9-990 ", "NC\n9-990", "NC\t9-990", "NC\x009-990", "NC\x7f9", "x" * 201, 5, ["NC"]):
+            return nc(medios=[{"medio": "otro", "importe": 121000.0, **({"descripcion": d} if d is not None else {}), **extra}],
+                      referencia={"tipo": "recibo", "punto_venta": 9, "numero": 990})
+        for d in (None, "", " ", " NC 9-990", "NC 9-990 ", "NC\n9-990", "NC\t9-990", "NC\x009-990", "NC\x7f9", "x" * 201, 5, ["NC"],
+                  "NC 9-990\u200b", "\u200bNC 9-990", "NC\u200d9-990", "NC\u00ad9-990", "NC\ufeff9-990"):
             with self.subTest(d=d):
                 rechaza(self, con(d), "descripcion_otro")
         gp.planificar(con("x" * 200), ref_base(), AHORA)
@@ -483,6 +485,25 @@ class PagoConOtroMedio(unittest.TestCase):
         rechaza(self, con("x" * 201), "descripcion_otro", ref=ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: None}))
         gp.planificar(con("x" * 200), ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: None}), AHORA)
 
+    def test_la_descripcion_de_una_nota_tiene_que_nombrar_su_numero(self):
+        def con(d, **ref):
+            return nc(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": d}], **ref)
+        for d in ("NOTA DE CREDITO", "NC 9-991", "NC 22-990", "NC 990", "NC 19-990"):
+            with self.subTest(d=d):
+                rechaza(self, con(d), "descripcion_otro")
+        for d in ("NC 9-990", "nc 0009 - 00000990", "NOTA DE CREDITO 9-990 AGOSTO"):
+            gp.planificar(con(d), ref_base(), AHORA)
+        # con un recibo la descripción es la forma de pago: no tiene que nombrar el número
+        gp.planificar(con("TARJETAS", referencia={"tipo": "recibo", "punto_venta": 4, "numero": 12}), ref_base(), AHORA)
+
+    def test_la_referencia_es_obligatoria_con_otro_medio(self):
+        for r in (None, "nada"):
+            rechaza(self, nc(referencia=r), "referencia")
+        p = nc()
+        del p["referencia"]
+        rechaza(self, p, "referencia")
+        gp.planificar(propuesta(), ref_base(), AHORA)     # efectivo no la necesita
+
     def test_con_cuenta_bancaria_no(self):
         rechaza(self, nc(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": "NC", "cuenta_bancaria_id": 11}]), "cuenta_invalida")
 
@@ -490,6 +511,7 @@ class PagoConOtroMedio(unittest.TestCase):
         rechaza(self, nc(imputacion=comprobante()), "imputacion_otro")
         rechaza(self, nc(imputacion={"modo": "automatica", "origen_compra": "n8n:7"}), "imputacion_otro")
         rechaza(self, nc(imputacion={"modo": "comprobante", "origen_compra": "n8n:7"}), "imputacion_otro")
+        rechaza(self, nc(imputacion={"modo": "automatica", "comprobante_id": 9001}), "imputacion_otro")
         rechaza(self, nc(imputacion=None), "imputacion_otro")
         rechaza(self, nc(imputacion={"modo": "a_cuenta"}), "modo_no_habilitado")
 
@@ -517,18 +539,32 @@ class PagoConOtroMedio(unittest.TestCase):
         rechaza(self, nc(), "posible_duplicado", ref=ref_base(otros_medios_recientes=[adentro]))
         gp.planificar(nc(), ref_base(otros_medios_recientes=[afuera]), AHORA)
 
-    def test_repetido_por_importe_con_otro_medio_a_30_dias(self):
-        for imp, dias, rechaza_ in ((121000.0, 0, True), (121000.9, 30, True), (120999.1, 30, True), (121001.5, 0, False), (121000.0, 31, False)):
+    def test_repetido_por_importe_con_otro_medio_a_60_dias_de_la_fecha_del_pago(self):
+        for imp, dias, rechaza_ in ((121000.0, 0, True), (121000.9, 60, True), (120999.1, 60, True), (121001.5, 0, False), (121000.0, 61, False)):
             with self.subTest(imp=imp, dias=dias):
                 fecha = datetime(2026, 11, 30) - timedelta(days=dias)
                 ref = ref_base(otros_medios_recientes=[otro_medio(descripcion="TARJETAS", importe=imp, fecha=fecha)])
                 if rechaza_:
-                    e = rechaza(self, nc(), "posible_duplicado", ref=ref)
-                    self.assertEqual(e.detalle["motivo"], "importe")
+                    self.assertEqual(rechaza(self, nc(), "posible_duplicado", ref=ref).detalle["motivo"], "importe")
                 else:
                     gp.planificar(nc(), ref, AHORA)
-        # sin referencia el importe igual se controla
-        rechaza(self, nc(referencia=None), "posible_duplicado", ref=ref_base(otros_medios_recientes=[otro_medio(importe=121000.0)]))
+        # la ventana es alrededor de la fecha del pago (la de la nota), no de hoy
+        antes = otro_medio(descripcion="X", importe=121000.0, fecha=datetime(2026, 10, 1))
+        rechaza(self, nc(fecha="2026-11-05"), "posible_duplicado", ref=ref_base(otros_medios_recientes=[antes]))
+
+    def test_repetido_por_importe_cargado_en_los_ultimos_60_dias_aunque_la_fec_pago_este_lejos(self):
+        # Administración atrasa fec_pago hasta 44 días: el repetido se ve por la fecha de carga
+        lejos = datetime(2026, 8, 1)
+        for carga, rechaza_ in ((datetime(2026, 11, 30), True), (datetime(2026, 10, 1), True), (datetime(2026, 9, 30), False), (None, False),
+                                (datetime(2026, 12, 5), False)):
+            with self.subTest(carga=carga):
+                e = {**otro_medio(descripcion="X", importe=121000.0, fecha=lejos), "carga": carga}
+                if rechaza_:
+                    self.assertEqual(rechaza(self, nc(), "posible_duplicado", ref=ref_base(otros_medios_recientes=[e])).detalle["motivo"], "importe")
+                else:
+                    gp.planificar(nc(), ref_base(otros_medios_recientes=[e]), AHORA)
+        # otro importe no es repetido aunque sea reciente
+        gp.planificar(nc(), ref_base(otros_medios_recientes=[{**otro_medio(importe=5.0, fecha=lejos), "carga": datetime(2026, 11, 29)}]), AHORA)
 
     def test_confirmar_duplicado_lo_deja_pasar_y_avisa(self):
         ref = ref_base(otros_medios_recientes=[otro_medio(descripcion="NC 9-990")])
