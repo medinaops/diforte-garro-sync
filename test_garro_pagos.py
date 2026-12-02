@@ -6,7 +6,7 @@ Todos los datos son inventados.
 
 import json
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import garro_cargas as gc
 import garro_pagos as gp
@@ -18,7 +18,7 @@ RAZON = "Proveedor de Prueba S.A."
 def ref_base(**cambios) -> gp.Referencias:
     datos = dict(
         proveedor={"id": 500, "razon_social": RAZON, "activo": True}, operario_id=77, caja={"id": 1, "habilitada": True},
-        cuenta_bancaria={"id": 11, "activa": True, "plan": 109}, cuenta_proveedores=89, cuenta_efectivo=4,
+        cuenta_bancaria={"id": 11, "activa": True, "plan": 109}, cuenta_proveedores=89, cuenta_efectivo=4, cuenta_otro=198,
         siguiente_nro_pago=102101, siguiente_grupo=301,
         objetivo={"id": 9001, "tipo": 1, "suc": 4, "nro": 123, "total": 121000.0, "saldo": 121000.0},
         candidatos=[], pagos_parecidos=[], largos={})
@@ -170,7 +170,7 @@ class Validaciones(unittest.TestCase):
         rechaza(self, propuesta(medios=[{"medio": "cheque", "importe": 121000.0}]), "medio_no_habilitado")
         rechaza(self, propuesta(medios=[{"medio": "efectivo", "importe": 100000.0},
                                         {"medio": "transferencia", "importe": 21000.0, "cuenta_bancaria_id": 11},
-                                        {"medio": "otro", "importe": 0.01}]), "medios")
+                                        {"medio": "otro", "importe": 0.01}]), "otro_solo")
 
     def test_caja(self):
         rechaza(self, propuesta(caja=2), "caja_invalida")
@@ -424,6 +424,157 @@ class Duplicado(unittest.TestCase):
         rechaza(self, propuesta(fecha="2026-12-30"), "fecha", ref=ref_base(pagos_parecidos=[self.ANTERIOR]))
         ref = ref_base(pagos_parecidos=[self.ANTERIOR], objetivo={"id": 9001, "tipo": 1, "suc": 4, "nro": 123, "total": 1.0, "saldo": 1.0})
         rechaza(self, propuesta(), "saldo_menor_al_pago", ref=ref)
+
+
+def nc(**cambios) -> dict:
+    """Una nota de crédito de proveedor cargada como pago con otro medio (como la carga Administración)."""
+    p = propuesta(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": "NC 9-990"}], imputacion={"modo": "automatica"},
+                  referencia={"tipo": "nota_credito", "punto_venta": 9, "numero": 990})
+    p.update(cambios)
+    return p
+
+
+def otro_medio(id=1700, descripcion="NOTA DE CREDITO", importe=5000.0, fecha=datetime(2026, 11, 20, 9, 0), nro=102050) -> dict:
+    return {"id": id, "nro": nro, "fecha": fecha, "descripcion": descripcion, "importe": importe}
+
+
+class PagoConOtroMedio(unittest.TestCase):
+    def test_la_nota_de_credito_valida_reproduce_las_filas_del_programa(self):
+        plan = gp.planificar(nc(), ref_base(candidatos=[cand(1, 10, 100000.0), cand(2, 12, 50000.0)]), AHORA)
+        (m,) = plan.medios
+        self.assertEqual((m["medio"], m["tabla"], m["tabla_vinculo"]), ("otro", "otro_medio_de_pago", "otro_medio_de_pago_en_pagos"))
+        self.assertEqual(m["fila"], {"des_otro_medio_de_pago": "NC 9-990", "imp_otro_medio_de_pago": 121000.0})
+        self.assertEqual(m["vinculo"], {"fk_id_caja": 1})
+        self.assertEqual([(x["es_debe"], x["fk_id_plan_de_cuenta"], x["imp_asiento_contable_movimiento"], x["obs_asiento_contable_movimiento"])
+                          for x in plan.asiento["movimientos"]], [(True, 89, 121000.0, ""), (False, 198, 121000.0, "")])
+        self.assertEqual(plan.asiento["fila"]["des_asiento_contable"], "ORDEN DE PAGO 0001-00102101 PROVEEDOR DE PRUEBA S.A.")
+        self.assertEqual(plan.modo, "automatica")
+        self.assertEqual([(i["fk_id_comprobante_compra"], i["imp_pago_en_comprobante_compra"]) for i in plan.imputaciones], [(1, 100000.0), (2, 21000.0)])
+        self.assertEqual(plan.resumen()["medios"], [{"medio": "otro", "importe": 121000.0, "descripcion": "NC 9-990"}])
+        self.assertEqual(set(m["fila"]) | {"id_otro_medio_de_pago"}, set(gp.COLUMNAS["otro_medio_de_pago"]))
+        self.assertEqual(set(m["vinculo"]) | {"id_otro_medio_de_pago_en_pago", "fk_id_pago", "fk_id_otro_medio_de_pago"},
+                         set(gp.COLUMNAS["otro_medio_de_pago_en_pagos"]))
+        for t in ("otro_medio_de_pago", "otro_medio_de_pago_en_pagos"):
+            self.assertEqual(set(gp.TIPOS[t]), set(gp.COLUMNAS[t]))
+
+    def test_el_vinculo_se_borra_antes_que_el_medio_y_las_tablas_nuevas_van_despues_del_banco(self):
+        t = gp.TABLAS_ESCRITO
+        self.assertEqual(t.index("otro_medio_de_pago") + 1, t.index("otro_medio_de_pago_en_pagos"))
+        self.assertGreater(t.index("otro_medio_de_pago"), t.index("movimientos_cuenta_bancaria_en_pagos"))
+        self.assertLess(t.index("otro_medio_de_pago_en_pagos"), t.index("asientos_contables"))
+
+    def test_otro_va_solo(self):
+        for otros in ({"medio": "efectivo", "importe": 1.0}, {"medio": "transferencia", "importe": 1.0, "cuenta_bancaria_id": 11}):
+            medios = [{"medio": "otro", "importe": 120999.0, "descripcion": "NC 9-990"}, otros]
+            rechaza(self, nc(medios=medios), "otro_solo")
+        rechaza(self, nc(medios=[{"medio": "otro", "importe": 60500.0, "descripcion": "a"}] * 2), "medios")
+
+    def test_descripcion_invalida(self):
+        def con(d, **extra):
+            return nc(medios=[{"medio": "otro", "importe": 121000.0, **({"descripcion": d} if d is not None else {}), **extra}])
+        for d in (None, "", " ", " NC 9-990", "NC 9-990 ", "NC\n9-990", "NC\t9-990", "NC\x009-990", "NC\x7f9", "x" * 201, 5, ["NC"]):
+            with self.subTest(d=d):
+                rechaza(self, con(d), "descripcion_otro")
+        gp.planificar(con("x" * 200), ref_base(), AHORA)
+        gp.planificar(con("Nota de crédito Ñ 9-990"), ref_base(), AHORA)
+        rechaza(self, con("x" * 11), "descripcion_otro", ref=ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: 10}))
+        gp.planificar(con("x" * 10), ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: 10}), AHORA)
+        # largo leído None (columna sin tope): se usan 200
+        rechaza(self, con("x" * 201), "descripcion_otro", ref=ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: None}))
+        gp.planificar(con("x" * 200), ref_base(largos={gp.LARGO_DESCRIPCION_OTRO: None}), AHORA)
+
+    def test_con_cuenta_bancaria_no(self):
+        rechaza(self, nc(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": "NC", "cuenta_bancaria_id": 11}]), "cuenta_invalida")
+
+    def test_imputacion_siempre_automatica(self):
+        rechaza(self, nc(imputacion=comprobante()), "imputacion_otro")
+        rechaza(self, nc(imputacion={"modo": "automatica", "origen_compra": "n8n:7"}), "imputacion_otro")
+        rechaza(self, nc(imputacion={"modo": "comprobante", "origen_compra": "n8n:7"}), "imputacion_otro")
+        rechaza(self, nc(imputacion=None), "imputacion_otro")
+        rechaza(self, nc(imputacion={"modo": "a_cuenta"}), "modo_no_habilitado")
+
+    def test_la_cuenta_otro_tiene_que_ser_la_198_solo_si_el_pago_la_usa(self):
+        for cuenta in (199, None, 0):
+            with self.subTest(cuenta=cuenta):
+                rechaza(self, nc(), "config_contable", ref=ref_base(cuenta_otro=cuenta))
+        # regresión: efectivo y transferencia siguen cargando aunque la configuración de «otro» no se haya podido leer
+        for p in (propuesta(), mixto(), propuesta(medios=[{"medio": "transferencia", "importe": 121000.0, "cuenta_bancaria_id": 11}])):
+            plan = gp.planificar(p, ref_base(cuenta_otro=None), AHORA)
+            self.assertNotIn(198, [x["fk_id_plan_de_cuenta"] for x in plan.asiento["movimientos"]])
+
+    def test_repetido_por_el_numero_en_la_descripcion(self):
+        for desc in ("NC 9-990", "nc 0009 - 00000990", "NOTA DE CREDITO 9-990", "NOTA DE CREDITO NRO 0009-00000990 DE AGOSTO", "9 -990"):
+            with self.subTest(desc=desc):
+                e = rechaza(self, nc(), "posible_duplicado", ref=ref_base(otros_medios_recientes=[otro_medio(descripcion=desc)]))
+                self.assertEqual((e.detalle["id"], e.detalle["motivo"]), (1700, "numero"))
+        for desc in ("NC 22-990", "NC 9-9900", "NC 19-990", "NC 9-99", "NOTA DE CREDITO", "", None, "NC 990"):
+            with self.subTest(otra=desc):
+                gp.planificar(nc(), ref_base(otros_medios_recientes=[otro_medio(descripcion=desc)]), AHORA)
+
+    def test_repetido_por_el_numero_solo_dentro_de_los_180_dias(self):
+        adentro = otro_medio(descripcion="NC 9-990", fecha=datetime(2026, 6, 3))     # 180 días antes del 30/11
+        afuera = otro_medio(descripcion="NC 9-990", fecha=datetime(2026, 6, 2))
+        rechaza(self, nc(), "posible_duplicado", ref=ref_base(otros_medios_recientes=[adentro]))
+        gp.planificar(nc(), ref_base(otros_medios_recientes=[afuera]), AHORA)
+
+    def test_repetido_por_importe_con_otro_medio_a_30_dias(self):
+        for imp, dias, rechaza_ in ((121000.0, 0, True), (121000.9, 30, True), (120999.1, 30, True), (121001.5, 0, False), (121000.0, 31, False)):
+            with self.subTest(imp=imp, dias=dias):
+                fecha = datetime(2026, 11, 30) - timedelta(days=dias)
+                ref = ref_base(otros_medios_recientes=[otro_medio(descripcion="TARJETAS", importe=imp, fecha=fecha)])
+                if rechaza_:
+                    e = rechaza(self, nc(), "posible_duplicado", ref=ref)
+                    self.assertEqual(e.detalle["motivo"], "importe")
+                else:
+                    gp.planificar(nc(), ref, AHORA)
+        # sin referencia el importe igual se controla
+        rechaza(self, nc(referencia=None), "posible_duplicado", ref=ref_base(otros_medios_recientes=[otro_medio(importe=121000.0)]))
+
+    def test_confirmar_duplicado_lo_deja_pasar_y_avisa(self):
+        ref = ref_base(otros_medios_recientes=[otro_medio(descripcion="NC 9-990")])
+        plan = gp.planificar(nc(confirmar_duplicado=True), ref, AHORA)
+        self.assertEqual((plan.duplicado_de["id"], plan.duplicado_de["motivo"]), (1700, "numero"))
+        self.assertTrue(any("pago parecido" in a for a in plan.avisos))
+        rechaza(self, nc(confirmar_duplicado="si"), "posible_duplicado", ref=ref)
+
+    def test_el_numero_pesa_mas_que_el_importe_y_el_pago_parecido_comun_tambien_frena(self):
+        ref = ref_base(otros_medios_recientes=[otro_medio(id=1, descripcion="NC 9-990", fecha=datetime(2026, 11, 1), importe=1.0),
+                                               otro_medio(id=2, descripcion="X", importe=121000.0, fecha=datetime(2026, 11, 29))])
+        self.assertEqual(rechaza(self, nc(), "posible_duplicado", ref=ref).detalle["id"], 1)
+        parecido = {"id": 5, "nro": 9, "fecha": datetime(2026, 11, 29), "importe": 121000.0}
+        self.assertEqual(rechaza(self, nc(), "posible_duplicado", ref=ref_base(pagos_parecidos=[parecido])).detalle["id"], 5)
+
+    def test_referencia_mal_armada(self):
+        for r in ("NC 9-990", {"tipo": "factura", "punto_venta": 9, "numero": 990}, {"tipo": "nota_credito", "punto_venta": 0, "numero": 990},
+                  {"tipo": "nota_credito", "punto_venta": 9}, {"tipo": "nota_credito", "punto_venta": "x", "numero": 990}, []):
+            with self.subTest(r=r):
+                rechaza(self, nc(referencia=r), "referencia")
+        gp.planificar(nc(referencia={"tipo": "recibo", "punto_venta": 4, "numero": 12}), ref_base(), AHORA)
+
+    def test_nota_mayor_que_la_deuda_queda_a_favor(self):
+        plan = gp.planificar(nc(), ref_base(candidatos=[cand(1, 10, 40000.0)]), AHORA)
+        self.assertEqual((plan.imputado, plan.a_favor), (40000.0, 81000.0))
+        self.assertTrue(any("a favor" in a for a in plan.avisos))
+
+    def test_sin_candidatos_todo_a_cuenta(self):
+        plan = gp.planificar(nc(), ref_base(candidatos=[]), AHORA)
+        self.assertEqual((plan.imputaciones, plan.imputado, plan.a_favor), ([], 0.0, 121000.0))
+
+    def test_nota_de_credito_comprobante_con_saldo_sin_aplicar_frena(self):
+        pendiente = {"id": 77, "tipo": 2, "suc": 9, "nro": 12, "saldo": 5000.0}
+        e = rechaza(self, nc(), "nc_comprobante_pendiente", ref=ref_base(nc_pendientes=[pendiente]))
+        self.assertEqual(e.detalle["comprobantes"], [pendiente])
+        for saldo in (1.0, 0.0, -1.0, 0.5):     # hasta $1 se considera aplicada
+            gp.planificar(nc(), ref_base(nc_pendientes=[{**pendiente, "saldo": saldo}]), AHORA)
+        rechaza(self, nc(), "nc_comprobante_pendiente", ref=ref_base(nc_pendientes=[{**pendiente, "saldo": -5000.0}]))
+        # solo se mira con otro medio
+        gp.planificar(propuesta(), ref_base(nc_pendientes=[pendiente]), AHORA)
+
+    def test_nota_ya_cargada_como_comprobante_frena(self):
+        ya = {"id": 88, "tipo": 2, "suc": 9, "nro": 990}
+        e = rechaza(self, nc(), "nc_ya_cargada_como_comprobante", ref=ref_base(nc_cargada=ya))
+        self.assertEqual(e.detalle, ya)
+        gp.planificar(propuesta(), ref_base(nc_cargada=ya), AHORA)
 
 
 if __name__ == "__main__":

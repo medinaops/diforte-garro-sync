@@ -5,6 +5,7 @@ compras y movimientos. Todos los datos son inventados.
 import json
 import os
 import unittest
+import re
 from datetime import date, datetime
 from unittest import mock
 
@@ -12,9 +13,9 @@ import garro_cargas as gc
 import garro_escritor as ge
 import garro_pagos as gp
 import test_garro_escritor as tge
-from test_garro_pagos import AHORA, automatica, cand, comprobante, mixto, propuesta, ref_base
+from test_garro_pagos import AHORA, automatica, cand, comprobante, mixto, nc, otro_medio, propuesta, ref_base
 
-IDS = {"pago": 900, "efectivo": 61, "efectivo_vinculo": 62, "banco": 71, "banco_vinculo": 72, "asiento": 5000,
+IDS = {"pago": 900, "efectivo": 61, "efectivo_vinculo": 62, "banco": 71, "banco_vinculo": 72, "otro": 81, "otro_vinculo": 82, "asiento": 5000,
        "movimientos": [7001, 7002, 7003], "imputaciones": [8001, 8002]}
 
 
@@ -27,8 +28,8 @@ def escrito_pago(plan, **cambios):
     e = {t: [] for t in gp.TABLAS_ESCRITO}
     e["pagos"] = [IDS["pago"]]
     for m in plan.medios:
-        e[m["tabla"]], e[m["tabla_vinculo"]] = ([IDS["efectivo"]], [IDS["efectivo_vinculo"]]) if m["medio"] == "efectivo" \
-            else ([IDS["banco"]], [IDS["banco_vinculo"]])
+        e[m["tabla"]], e[m["tabla_vinculo"]] = ([IDS[m["medio"] if m["medio"] != "transferencia" else "banco"]],
+                                                [IDS[(m["medio"] if m["medio"] != "transferencia" else "banco") + "_vinculo"]])
     e["asientos_contables"] = [IDS["asiento"]]
     e["asientos_contables_movimientos"] = IDS["movimientos"][:len(plan.asiento["movimientos"])]
     e["pagos_en_comprobantes_compras"] = IDS["imputaciones"][:len(plan.imputaciones)]
@@ -43,12 +44,14 @@ def guion_pago(plan, escrito, filas=None, imputadas=None, **cambios):
     esperadas.update(filas or {})
     efectivo = "efectivo_medio_de_pago" in escrito and escrito["efectivo_medio_de_pago"]
     banco = escrito["movimientos_cuentas_bancarias"]
+    otro = escrito["otro_medio_de_pago"]
     columnas = gp.COLUMNAS["pagos_en_comprobantes_compras"]
     imps = [tuple({"id_pago_en_comprobante_compra": i, "fk_id_pago": IDS["pago"], **x}[c] for c in columnas)
             for i, x in zip(escrito["pagos_en_comprobantes_compras"], plan.imputaciones)]
     guion = {
         "FROM efectivo_medio_de_pago_en_pagos WHERE fk_id_pago": [(escrito["efectivo_medio_de_pago_en_pagos"][0], escrito["efectivo_medio_de_pago"][0])] if efectivo else [],
         "FROM movimientos_cuenta_bancaria_en_pagos WHERE fk_id_pago": [(escrito["movimientos_cuenta_bancaria_en_pagos"][0], banco[0])] if banco else [],
+        "FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(escrito["otro_medio_de_pago_en_pagos"][0], otro[0])] if otro else [],
         "SELECT id_asiento_contable FROM asientos_contables WHERE fk_id_pago": [(IDS["asiento"],)],
         "SELECT id_pago FROM pagos WHERE id_pago": [(IDS["pago"],)],
         "SELECT id_asiento_contable_movimiento FROM": [(i,) for i in escrito["asientos_contables_movimientos"]],
@@ -1095,7 +1098,7 @@ class EstructuraDePagos(tge.Base):
                 mock.patch.object(ge, "leer_referencias_pago", return_value=rp):
             r = ge.comprobar_estructura({})
         self.assertEqual(r["ordenes_de_pago"], {"caja": True, "cuenta_bancaria": True, "cuenta_contable_del_banco_confirmada": True,
-                                                "cuentas_de_configuracion": True, "proximo_numero": 102101})
+                                                "cuentas_de_configuracion": True, "cuenta_otro": True, "proximo_numero": 102101})
         with mock.patch.object(ge, "conectar_garro", return_value=mock.MagicMock()), \
                 mock.patch.object(ge, "verificar_estructura", return_value={}), \
                 mock.patch.object(ge, "leer_referencias", return_value=ref_c), \
@@ -1104,6 +1107,325 @@ class EstructuraDePagos(tge.Base):
             r = ge.comprobar_estructura({})
         self.assertFalse(r["ordenes_de_pago"]["cuenta_contable_del_banco_confirmada"])
         self.assertFalse(r["ordenes_de_pago"]["cuentas_de_configuracion"])
+        with mock.patch.object(ge, "conectar_garro", return_value=mock.MagicMock()), \
+                mock.patch.object(ge, "verificar_estructura", return_value={}), \
+                mock.patch.object(ge, "leer_referencias", return_value=ref_c), \
+                mock.patch.object(ge, "leer_referencias_movimiento", return_value=tge.ref_mov()), \
+                mock.patch.object(ge, "leer_referencias_pago", return_value=ref_base(cuenta_otro=199)):
+            r = ge.comprobar_estructura({})
+        self.assertFalse(r["ordenes_de_pago"]["cuenta_otro"])
+
+
+def plan_nc(**ref):
+    return gp.planificar(nc(), ref_base(**ref), AHORA)
+
+
+class PagoConOtroMedioEnElEscritor(tge.Base):
+    class CursorIds(EscribirPago.CursorIds):
+        pass
+
+    # ---- escribir
+    def test_escribe_las_dos_tablas_nuevas_en_su_lugar_y_el_vinculo_apunta_al_medio(self):
+        cur = EscribirPago.CursorIds()
+        e = ge.escribir_pago(cur, plan_nc())
+        tablas = [s.split('INSERT INTO public."')[1].split('"')[0] for s, _ in cur.sentencias]
+        self.assertEqual(tablas, ["pagos", "otro_medio_de_pago", "otro_medio_de_pago_en_pagos", "asientos_contables",
+                                  "asientos_contables_movimientos", "asientos_contables_movimientos"])
+        self.assertEqual((e["otro_medio_de_pago"], e["otro_medio_de_pago_en_pagos"]), ([102], [103]))
+        self.assertEqual((e["efectivo_medio_de_pago"], e["movimientos_cuentas_bancarias"], e["pagos_en_comprobantes_compras"]), ([], [], []))
+        medio = dict(zip(gp.COLUMNAS["otro_medio_de_pago"][1:], cur.sentencias[1][1]))
+        self.assertEqual(medio, {"des_otro_medio_de_pago": "NC 9-990", "imp_otro_medio_de_pago": 121000.0})
+        vinculo = dict(zip(gp.COLUMNAS["otro_medio_de_pago_en_pagos"][1:], cur.sentencias[2][1]))
+        self.assertEqual(vinculo, {"fk_id_pago": 101, "fk_id_otro_medio_de_pago": 102, "fk_id_caja": 1})
+        haber = dict(zip(gp.COLUMNAS["asientos_contables_movimientos"][1:], cur.sentencias[5][1]))
+        self.assertEqual((haber["fk_id_plan_de_cuenta"], haber["es_haber"]), (198, True))
+
+    # ---- verificar
+    def verifica(self, plan, escrito, **kw):
+        ge.verificar_pago(tge.CursorGuion(guion_pago(plan, escrito, **kw)), plan, escrito)
+
+    def falla(self, plan, escrito, **kw):
+        with self.assertRaises(AssertionError):
+            self.verifica(plan, escrito, **kw)
+
+    def test_un_otro_medio_propio_pasa_y_no_cuenta_como_ajeno(self):
+        plan = plan_nc()
+        e = escrito_pago(plan)
+        self.verifica(plan, e)
+        cur = tge.CursorGuion(guion_pago(plan, e))
+        ge.verificar_pago(cur, plan, e)
+        sql, params = next(c for c in cur.consultas if "FROM cheques_en_pagos WHERE" in c[0])
+        self.assertEqual(params, (900, 900, [82], 900, 900))
+        self.assertIn("id_otro_medio_de_pago_en_pago <> ALL(%s)", sql)
+        conj = plan_nc(candidatos=[cand(1, 10, 50000.0), cand(2, 11, 90000.0)])
+        e2 = escrito_pago(conj)
+        self.verifica(conj, e2)
+
+    def test_un_otro_medio_ajeno_colgado_del_pago_frena(self):
+        plan = plan_nc()
+        e = escrito_pago(plan)
+        self.falla(plan, e, **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(82, 81), (99, 98)]})
+        self.falla(plan, e, **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": []})            # el propio ya no está
+        self.falla(plan, e, **{"FROM cheques_en_pagos WHERE": [(1,)]})                              # lo ajeno que cuenta la consulta
+        efectivo = plan_de()
+        self.falla(efectivo, escrito_pago(efectivo), **{"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(82, 81)]})
+        self.falla(plan_de(), escrito_pago(plan_de()), **{"FROM cheques_en_pagos WHERE": [(1,)]})
+
+    def test_la_descripcion_releida_tiene_que_ser_la_del_plan_y_cada_columna_cuenta(self):
+        plan = plan_nc()
+        e = escrito_pago(plan)
+        base = [tuple(d[c] for c in gp.COLUMNAS[t]) for t, d in ge._esperadas_pago(plan, e).items() if t == "otro_medio_de_pago"][0]
+        for k, columna in enumerate(gp.COLUMNAS["otro_medio_de_pago"]):
+            fila = list(base)
+            fila[k] = tge.distinto(fila[k])
+            with self.subTest(columna=columna):
+                self.falla(plan, e, filas={"otro_medio_de_pago": [tuple(fila)]})
+        self.falla(plan, e, filas={"otro_medio_de_pago": [(base[0], "NC 9-991", base[2])]})
+        vinculo = [tuple(d[c] for c in gp.COLUMNAS[t]) for t, d in ge._esperadas_pago(plan, e).items() if t == "otro_medio_de_pago_en_pagos"][0]
+        self.falla(plan, e, filas={"otro_medio_de_pago_en_pagos": [vinculo[:3] + (2,)]})            # otra caja
+
+    def test_el_asiento_de_la_nota_es_debe_89_haber_198(self):
+        plan = plan_nc()
+        e = escrito_pago(plan)
+        base = dict(guion_pago(plan, e))["SELECT fk_id_plan_de_cuenta, es_haber"]
+        self.assertEqual([(c, h) for c, h, *_ in base], [(89, False), (198, True)])
+        self.falla(plan, e, **{"SELECT fk_id_plan_de_cuenta, es_haber": [base[0], (4,) + base[1][1:]]})
+
+    # ---- escrito normalizado y huella
+    def test_normalizar_acepta_un_otro_medio_y_rechaza_los_registros_rotos(self):
+        e = {**escrito_pago(plan_nc()), "huella": "h"}
+        n = ge._normalizar_escrito(e)
+        self.assertEqual((n["otro_medio_de_pago"], n["otro_medio_de_pago_en_pagos"]), ([81], [82]))
+        malos = ({"otro_medio_de_pago": [81, 83], "otro_medio_de_pago_en_pagos": [82, 84]}, {"otro_medio_de_pago_en_pagos": []},
+                 {"otro_medio_de_pago": [], "otro_medio_de_pago_en_pagos": []}, {"asientos_contables_movimientos": [7001, 7002, 7003]},
+                 {"asientos_contables_movimientos": [7001]}, {"otro_medio_de_pago": ["x"]})
+        for cambio in malos:
+            with self.subTest(cambio=cambio), self.assertRaises(ge.ErrorDeshacer) as cm:
+                ge._normalizar_escrito({**e, **cambio})
+            self.assertEqual(cm.exception.codigo, "escrito_invalido")
+        # el registro de un pago de la v1.11 (sin las claves nuevas) sigue siendo válido
+        viejo = {k: v for k, v in {**escrito_pago(plan_de()), "huella": "h"}.items() if not k.startswith("otro_medio")}
+        self.assertEqual(ge._normalizar_escrito(viejo)["otro_medio_de_pago"], [])
+
+    class CursorHuella:
+        """Devuelve, por tabla, una fila inventada y estable; anota las tablas consultadas."""
+        def __init__(self):
+            self.tablas = []
+
+        def execute(self, sql, params=None):
+            self.t = re.search(r'FROM public\."(\w+)"', sql).group(1)
+            self.tablas.append(self.t)
+
+        def fetchall(self):
+            return [tuple(datetime(2026, 11, 30, 16, 5, 9) if "fec" in c or c == "fecha" else 121000.5 if c.startswith("imp")
+                          else f"t{self.t[:3]}" if c.startswith(("des", "obs", "nro_mov")) else 7 for c in gp.COLUMNAS[self.t])]
+
+    def test_la_huella_de_un_pago_de_la_v1_11_queda_identica(self):
+        # Valor calculado con el código de la v1.11.2 (antes de sumar las tablas de otro medio) sobre las mismas filas.
+        e = {t: [i + 1] for i, t in enumerate(gp.TABLAS_ESCRITO)}
+        e["otro_medio_de_pago"], e["otro_medio_de_pago_en_pagos"] = [], []
+        cur = self.CursorHuella()
+        self.assertEqual(ge.huella(cur, e, gp.TABLAS_ESCRITO), "501208d804240eb0b4a2720aa76396faa464e8972cee730a3b62a4c40dd11eb5")
+        self.assertNotIn("otro_medio_de_pago", cur.tablas)
+        e.pop("otro_medio_de_pago"), e.pop("otro_medio_de_pago_en_pagos")      # un registro viejo ni trae las claves
+        self.assertEqual(ge.huella(self.CursorHuella(), e, gp.TABLAS_ESCRITO), "501208d804240eb0b4a2720aa76396faa464e8972cee730a3b62a4c40dd11eb5")
+
+    def test_con_ids_de_otro_medio_la_huella_los_incluye_y_cambia(self):
+        e = {t: [i + 1] for i, t in enumerate(gp.TABLAS_ESCRITO)}
+        cur = self.CursorHuella()
+        con = ge.huella(cur, e, gp.TABLAS_ESCRITO)
+        self.assertIn("otro_medio_de_pago", cur.tablas)
+        self.assertIn("otro_medio_de_pago_en_pagos", cur.tablas)
+        self.assertNotEqual(con, "501208d804240eb0b4a2720aa76396faa464e8972cee730a3b62a4c40dd11eb5")
+
+    # ---- flujo
+    def test_el_flujo_carga_la_nota_y_devuelve_la_descripcion_en_el_plan(self):
+        r, con, m = _FlujoNC.correr_nc(self, False)
+        self.assertEqual((r["estado"], r["clase"]), ("cargada", "pago"))
+        self.assertEqual(r["plan"]["medios"], [{"medio": "otro", "importe": 121000.0, "descripcion": "NC 9-990"}])
+        con.commit.assert_called_once()
+
+    def test_el_flujo_rechaza_el_repetido_la_nc_pendiente_y_la_ya_cargada_sin_escribir(self):
+        casos = ((dict(otros_medios_recientes=[otro_medio(descripcion="NC 9-990")]), "posible_duplicado"),
+                 (dict(nc_pendientes=[{"id": 1, "tipo": 2, "suc": 1, "nro": 1, "saldo": 10.0}]), "nc_comprobante_pendiente"),
+                 (dict(nc_cargada={"id": 1, "tipo": 2, "suc": 9, "nro": 990}), "nc_ya_cargada_como_comprobante"))
+        for ref, codigo in casos:
+            with self.subTest(codigo=codigo):
+                r, con, m = _FlujoNC.correr_nc(self, False, ref=ref_base(**ref))
+                self.assertEqual((r["estado"], r["codigo"]), ("rechazada", codigo))
+                self.assertIn("detalle", r)
+                m["escribir"].assert_not_called()
+                con.commit.assert_not_called()
+
+    def test_confirmar_duplicado_en_el_flujo_carga(self):
+        r, con, m = _FlujoNC.correr_nc(self, False, p=nc(confirmar_duplicado=True),
+                                       ref=ref_base(otros_medios_recientes=[otro_medio(descripcion="NC 9-990")]))
+        self.assertEqual((r["estado"], r["duplicado_de"]["motivo"]), ("cargada", "numero"))
+
+    # ---- deshacer
+    def test_deshacer_borra_el_vinculo_antes_que_el_medio(self):
+        plan = plan_nc()
+        preparar = DeshacerPago.preparar
+        t = DeshacerPago("test_sin_confirmar_solo_informa")
+        t.setUp()
+        self.addCleanup(lambda: (t.doCleanups(), t.tearDown()))
+        con, cur, _ = preparar(t, plan=plan)
+        r = t.deshacer(True)
+        self.assertEqual((r["estado"], r["pago_id"]), ("deshecha", 900))
+        self.assertEqual(cur.borrados, ["asientos_contables_movimientos", "asientos_contables", "otro_medio_de_pago_en_pagos",
+                                        "otro_medio_de_pago", "pagos"])
+        self.assertEqual(r["borrado"]["otro_medio_de_pago"], 1)
+
+    def test_deshacer_se_niega_si_el_otro_medio_se_uso_en_un_recibo_o_si_cuelga_otro(self):
+        plan = plan_nc()
+        for extra in ({"colgadas": ["otro_medio_de_pago_en_recibos.fk_id_otro_medio_de_pago"]},
+                      {"FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago": [(82, 81), (99, 98)]}):
+            t = DeshacerPago("test_sin_confirmar_solo_informa")
+            t.setUp()
+            self.addCleanup(lambda t=t: (t.doCleanups(), t.tearDown()))
+            kw = extra if "colgadas" in extra else {"cambios": extra}
+            con, cur, _ = DeshacerPago.preparar(t, plan=plan, **(kw if "colgadas" in kw else extra))
+            r = t.deshacer(True)
+            self.assertEqual(r["estado"], "rechazada")
+            self.assertEqual(cur.borrados, [])
+            con.commit.assert_not_called()
+
+    def test_las_filas_colgadas_buscan_por_la_columna_del_otro_medio_y_no_cuentan_las_propias(self):
+        plan = plan_nc()
+        cur = tge.CursorGuion([("FROM pg_constraint", []),
+                               ("information_schema.columns AS c", [("otro_medio_de_pago_en_recibos", "fk_id_otro_medio_de_pago"),
+                                                                    ("otro_medio_de_pago_en_pagos", "fk_id_otro_medio_de_pago")]),
+                               ("SELECT count(*) FROM public", [(1,)])])
+        res = ge._filas_colgadas_pago(cur, escrito_pago(plan))
+        self.assertEqual(res, ["otro_medio_de_pago_en_pagos.fk_id_otro_medio_de_pago", "otro_medio_de_pago_en_recibos.fk_id_otro_medio_de_pago"])
+        propia = next(c for c in cur.consultas if '"otro_medio_de_pago_en_pagos"' in c[0] and "SELECT count" in c[0])
+        self.assertIn("id_otro_medio_de_pago_en_pago <> ALL(%s)", propia[0])
+        self.assertEqual(propia[1], [[81], [82]])
+
+    # ---- retomada
+    def test_la_retomada_encuentra_la_nota_ya_cargada_y_la_huella_se_compara_con_las_dos_tablas(self):
+        t = RetomadaDePago("test_nada_encontrado_es_conclusivo")
+        t.setUp()
+        self.addCleanup(lambda: (t.doCleanups(), t.tearDown()))
+        plan = plan_nc()
+        e = {**escrito_pago(plan), "huella": "h"}
+        ge.diario_escribir("cargada", {"id": 8, "clave": "p"}, "b", escrito=e)
+        carga = t.carga(payload={"propuesta": nc(), "total_pesos": 121000.0})
+        vistas = []
+        with mock.patch.object(ge, "huella", side_effect=lambda cur, esc, tablas: vistas.append((esc, tablas)) or "h"):
+            (res, cur) = t.buscar(carga=carga, **{"FROM pagos AS p WHERE": [(900, 102101)], "FROM pagos_en_comprobantes_compras": []})
+        self.assertEqual(res[:2], (900, True))
+        self.assertNotIn("problema", res[2])
+        self.assertEqual((res[2]["imputaciones"], res[2]["a_favor"]), ([], 121000.0))
+        self.assertEqual(vistas[0][1], gp.TABLAS_ESCRITO)
+        self.assertEqual(vistas[0][0]["otro_medio_de_pago"], [81])
+
+    # ---- referencias
+    def test_buscar_en_la_retomada_cuenta_el_otro_medio_en_el_total_del_pago(self):
+        self.assertIn("otro_medio_de_pago_en_pagos", ge._MEDIOS_DE_PAGO)
+
+
+class _FlujoNC(_Flujo):
+    def correr_nc(test, en_seco, p=None, ref=None):
+        flujo = _FlujoNC("correr")
+        flujo.setUp()
+        test.addCleanup(lambda: (flujo.doCleanups(), flujo.tearDown()))
+        return flujo.correr(en_seco, carga=flujo.carga(p or nc()), ref=ref or ref_base())
+
+    def runTest(self):
+        pass
+
+
+class ReferenciasDeUnPagoConOtroMedio(tge.Base):
+    """Las lecturas que el planificador necesita para «otro medio»."""
+
+    def leer(self, p, cur=None, dep=None):
+        cur = cur or self.cursor()
+        return ge.leer_referencias_pago(cur, p, AHORA, {}, {"asientos_contables.des_asiento_contable": 90}, dep), cur
+
+    def cursor(self, **filas):
+        guion = {
+            "FROM proveedores WHERE id_proveedor": [(500, "Proveedor de Prueba S.A.", True)],
+            "FROM operarios": [(77,)], "FROM cajas": [(1, True)], "FROM cuentas_bancarias": [(11, True, 109)],
+            "SELECT fk_id_plan_de_cuenta_otro": [(198,)],
+            "FROM information_schema.columns WHERE table_schema = 'public'": [(1,)],
+            "FROM planes_de_cuentas_config": [(89, 4)],
+            "max(nro_pago)": [(102101,)], "max(nro_grupo_asiento_contable)": [(301,)],
+            "JOIN otro_medio_de_pago_en_pagos AS op": [],
+            "FROM pg_class c": [(1,)],
+            "NOT EXISTS (SELECT 1 FROM notas_creditos_compras_en_pagos": [],
+            "FROM comprobantes_compras WHERE fk_id_proveedor": [],
+            "c.estado_comprobante_compra = 'activo'": [],
+            "FROM pagos AS p WHERE p.fk_id_proveedor": [],
+        }
+        guion.update(filas)
+        return tge.CursorGuion(list(guion.items()))
+
+    def test_la_cuenta_del_haber_de_otro_sale_de_su_columna(self):
+        ref, cur = self.leer(nc())
+        self.assertEqual(ref.cuenta_otro, 198)
+        sql, _ = next(c for c in cur.consultas if "information_schema.columns" in c[0])
+        self.assertIn("column_name = 'fk_id_plan_de_cuenta_efectivo'", sql)    # la primera sigue siendo la de efectivo
+        self.assertTrue(any("column_name = 'fk_id_plan_de_cuenta_otro'" in c[0] for c in cur.consultas))
+        ref, _ = self.leer(nc(), cur=self.cursor(**{"SELECT fk_id_plan_de_cuenta_otro": [(198,), (199,)]}))
+        self.assertIsNone(ref.cuenta_otro)
+        ref, cur = self.leer(propuesta(), cur=self.cursor(**{"FROM information_schema.columns WHERE table_schema = 'public'": []}))
+        self.assertIsNone(ref.cuenta_otro)
+        self.assertFalse(any("fk_id_plan_de_cuenta_otro FROM" in c[0] for c in cur.consultas))
+
+    def test_lee_los_otros_medios_del_proveedor_de_180_dias_atras_a_30_adelante(self):
+        fila = (1700, 102050, datetime(2026, 11, 20, 9, 0), "NC 9-990", 5000.0)
+        ref, cur = self.leer(nc(), cur=self.cursor(**{"JOIN otro_medio_de_pago_en_pagos AS op": [fila, (1701, 5, datetime(2026, 11, 21), None, None)]}))
+        self.assertEqual(ref.otros_medios_recientes, [
+            {"id": 1700, "nro": 102050, "fecha": datetime(2026, 11, 20, 9, 0), "descripcion": "NC 9-990", "importe": 5000.0},
+            {"id": 1701, "nro": 5, "fecha": datetime(2026, 11, 21), "descripcion": None, "importe": None}])
+        sql, params = next(c for c in cur.consultas if "JOIN otro_medio_de_pago_en_pagos AS op" in c[0])
+        self.assertEqual(params, (500, date(2026, 6, 3), date(2026, 12, 30)))
+
+    def test_sin_otro_medio_no_lee_nada_de_notas_ni_de_otros_medios(self):
+        _, cur = self.leer(propuesta())
+        for texto in ("JOIN otro_medio_de_pago_en_pagos", "notas_creditos_compras_en_pagos", "FROM comprobantes_compras WHERE"):
+            self.assertFalse(any(texto in c[0] for c in cur.consultas), texto)
+
+    def test_nc_comprobante_con_saldo_sin_aplicar_mide_total_menos_imputado_y_excluye_las_aplicadas(self):
+        filas = [(77, datetime(2026, 1, 5), 2, 9, 12, 500000, 100000), (78, datetime(2026, 1, 6), 4, 9, 13, 100000, 100000)]
+        ref, cur = self.leer(nc(), cur=self.cursor(**{"NOT EXISTS (SELECT 1 FROM notas_creditos_compras_en_pagos": filas}))
+        self.assertEqual([(c["id"], c["saldo"]) for c in ref.nc_pendientes], [(77, 4000.0), (78, 0.0)])
+        sql, params = next(c for c in cur.consultas if "NOT EXISTS" in c[0])
+        self.assertEqual(params, (500, [2, 4, 14]))
+        for texto in ("genera_cta_cte IS TRUE", "estado_comprobante_compra = 'activo'", "pagos_en_comprobantes_compras",
+                      "notas_creditos_compras_en_pagos AS n WHERE n.fk_id_comprobante_compra = c.id_comprobante_compra"):
+            self.assertIn(texto, sql)
+        # y el planificador, con esas lecturas, frena por la 77 y no por la 78
+        e = rechaza_con(self, nc(), ref)
+        self.assertEqual([c["id"] for c in e.detalle["comprobantes"]], [77])
+
+    def test_una_tabla_de_notas_ausente_es_un_error_de_estructura(self):
+        with self.assertRaises(ge.ErrorEstructura):
+            self.leer(nc(), cur=self.cursor(**{"FROM pg_class c": []}))
+
+    def test_la_nc_de_la_referencia_ya_cargada_como_comprobante(self):
+        ref, cur = self.leer(nc(), cur=self.cursor(**{"FROM comprobantes_compras WHERE fk_id_proveedor": [(88, 2, 9, 990)]}))
+        self.assertEqual(ref.nc_cargada, {"id": 88, "tipo": 2, "suc": 9, "nro": 990})
+        sql, params = next(c for c in cur.consultas if "FROM comprobantes_compras WHERE fk_id_proveedor" in c[0])
+        self.assertEqual(params, (500, [2, 4], 9, 990))
+        e = rechaza_con(self, nc(), ref)
+        self.assertEqual(e.codigo, "nc_ya_cargada_como_comprobante")
+
+    def test_sin_referencia_o_de_recibo_no_busca_la_nc_como_comprobante(self):
+        for p in (nc(referencia=None), nc(referencia={"tipo": "recibo", "punto_venta": 9, "numero": 990}), nc(referencia={"tipo": "x"})):
+            _, cur = self.leer(p)
+            self.assertFalse(any("FROM comprobantes_compras WHERE fk_id_proveedor" in c[0] for c in cur.consultas))
+
+    def test_sin_proveedor_no_busca_nada(self):
+        _, cur = self.leer(nc(), cur=self.cursor(**{"FROM proveedores WHERE id_proveedor": []}))
+        self.assertFalse(any("notas_creditos" in c[0] or "JOIN otro_medio" in c[0] for c in cur.consultas))
+
+
+def rechaza_con(test, p, ref):
+    with test.assertRaises(gc.NoCargable) as cm:
+        gp.planificar(p, ref, AHORA)
+    return cm.exception
 
 
 if __name__ == "__main__":

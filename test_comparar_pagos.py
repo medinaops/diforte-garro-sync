@@ -5,6 +5,7 @@ import unittest
 from datetime import datetime
 
 import comparar_pagos as cp
+import garro_escritor as ge
 import garro_pagos as gp
 from test_garro_pagos import AHORA, mixto, propuesta, ref_base
 
@@ -21,7 +22,7 @@ def leido(plan: gp.Plan, base_id: int, operario: int | None = None, **cambios_pa
     filas = {"pagos": [pago]}
     for m in plan.medios:
         medio = {gp.COLUMNAS[m["tabla"]][0]: base_id + 1000, **m["fila"]}
-        clave = "fk_id_efectivo_medio_de_pago" if m["medio"] == "efectivo" else "fk_id_movimiento_cuenta_bancaria"
+        clave = ge.CLAVE_DEL_MEDIO[m["medio"]]
         filas[m["tabla"]] = [medio]
         filas[m["tabla_vinculo"]] = [{gp.COLUMNAS[m["tabla_vinculo"]][0]: base_id + 2000, "fk_id_pago": base_id, clave: base_id + 1000, **m["vinculo"]}]
     filas["asientos_contables"] = [{"id_asiento_contable": base_id + 3000, **plan.asiento["fila"], "fk_id_pago": base_id,
@@ -63,7 +64,9 @@ class Comparar(unittest.TestCase):
                     valor + 1 if isinstance(valor, (int, float)) else str(valor) + "x"
                 r = cp.comparar(humano, bot)
                 with self.subTest(tabla=tabla, columna=columna):
-                    self.assertEqual(r["inesperadas"], 1, [l for l in r["lineas"] if l[4] != "IGUAL"])
+                    # La caja del vínculo además tiene su propia regla de forma (tiene que ser la 1).
+                    esperadas = 2 if columna == "fk_id_caja" and tabla in cp.VINCULOS.values() else 1
+                    self.assertEqual(r["inesperadas"], esperadas, [l for l in r["lineas"] if l[4] != "IGUAL"])
                     self.assertTrue(any(l[:2] == (tabla, columna) and l[4] == "DISTINTA" for l in r["lineas"]))
 
     def test_los_movimientos_del_asiento_tienen_que_ser_del_mismo_lado_y_cuenta(self):
@@ -142,16 +145,68 @@ class Comparar(unittest.TestCase):
         self.assertEqual(cp.mostrar("imp_efectivo_medio_de_pago", 5.0), "5.0")
 
 
+class CompararOtroMedio(unittest.TestCase):
+    def nc(self, base_id, descripcion="NC 9-990", **ref):
+        p = propuesta(medios=[{"medio": "otro", "importe": 121000.0, "descripcion": descripcion}], imputacion={"modo": "automatica"})
+        return leido(plan_de(p, **ref), base_id, operario=7)
+
+    def test_la_nota_del_bot_contra_la_de_una_persona_con_otra_descripcion_no_es_una_diferencia(self):
+        humano = self.nc(110, descripcion="NOTA DE CREDITO")
+        r = cp.comparar(humano, self.nc(600))
+        self.assertEqual((r["problemas"], r["inesperadas"]), ([], 0), [l for l in r["lineas"] if l[4] == "DISTINTA"])
+        estados = {(t, c): e for t, c, _, _, e in r["lineas"]}
+        self.assertEqual(estados[("otro_medio_de_pago", "des_otro_medio_de_pago")], "ESPERADA")
+        self.assertEqual(estados[("otro_medio_de_pago_en_pagos", "fk_id_caja")], "IGUAL")
+        self.assertTrue(any("haber a la cuenta 198 (bot)" in l[1] and l[4] == "IGUAL" for l in r["lineas"]))
+        self.assertEqual(cp.mostrar("des_otro_medio_de_pago", "NC 9-990"), "texto(8)")
+
+    def test_el_haber_en_otra_cuenta_la_caja_distinta_o_la_descripcion_vacia_son_inesperados(self):
+        humano = self.nc(110)
+        casos = (
+            ("haber 199", lambda b: b["movimientos"][1].update(fk_id_plan_de_cuenta=199)),
+            ("caja 2", lambda b: b["filas"]["otro_medio_de_pago_en_pagos"][0].update(fk_id_caja=2)),
+            ("descripcion con espacio", lambda b: b["filas"]["otro_medio_de_pago"][0].update(des_otro_medio_de_pago="NC ")),
+            ("descripcion de 201", lambda b: b["filas"]["otro_medio_de_pago"][0].update(des_otro_medio_de_pago="x" * 201)),
+        )
+        for nombre, cambiar in casos:
+            bot = self.nc(600)
+            cambiar(bot)
+            with self.subTest(nombre):
+                self.assertGreaterEqual(cp.comparar(humano, bot)["inesperadas"], 1)
+
+    def test_no_se_compara_una_nota_con_un_pago_en_efectivo(self):
+        r = cp.comparar(leido(plan_de(), 110), self.nc(600))
+        self.assertIn("No se pueden comparar", r["problemas"][0])
+        self.assertIn("otro", r["problemas"][0])
+
+    def test_lee_el_otro_medio_con_su_vinculo(self):
+        import test_garro_escritor as tge
+        esperado = self.nc(110)
+        guion = [("FROM public.pagos WHERE", [tuple(esperado["filas"]["pagos"][0][c] for c in gp.COLUMNAS["pagos"])])]
+        for medio, tabla in cp.MEDIOS.items():
+            vinc = cp.VINCULOS[medio]
+            guion.append((f"FROM public.{vinc} WHERE", [tuple(esperado["filas"][vinc][0][c] for c in gp.COLUMNAS[vinc])] if esperado["filas"].get(vinc) else []))
+            guion.append((f"FROM public.{tabla} WHERE", [tuple(esperado["filas"][tabla][0][c] for c in gp.COLUMNAS[tabla])] if esperado["filas"].get(tabla) else []))
+        guion += [("FROM public.asientos_contables WHERE", [tuple(esperado["filas"]["asientos_contables"][0][c] for c in gp.COLUMNAS["asientos_contables"])]),
+                  ("FROM public.asientos_contables_movimientos WHERE", [tuple(m[c] for c in gp.COLUMNAS["asientos_contables_movimientos"]) for m in esperado["movimientos"]]),
+                  ("FROM public.pagos_en_comprobantes_compras WHERE", []), ("information_schema.columns", [("otro_medio_de_pago_en_pagos",)])]
+        leido_ = cp.leer_pago(tge.CursorGuion(guion), 110)
+        self.assertEqual(leido_["filas"]["otro_medio_de_pago"], esperado["filas"]["otro_medio_de_pago"])
+        self.assertEqual(leido_["otras"], {})
+        self.assertEqual(cp.comparar(leido_, esperado)["problemas"], [])
+
+
 class LeerPago(unittest.TestCase):
     def test_lee_las_filas_con_sus_columnas_y_cuenta_lo_que_cuelga(self):
         import test_garro_escritor as tge
         plan = plan_de(mixto())
         esperado = leido(plan, 110)
+        esperado["filas"].update({"otro_medio_de_pago": [], "otro_medio_de_pago_en_pagos": []})   # el pago no tiene otro medio
         guion = [("FROM public.pagos WHERE", [tuple(esperado["filas"]["pagos"][0][c] for c in gp.COLUMNAS["pagos"])])]
         for medio, tabla in cp.MEDIOS.items():
             vinc = cp.VINCULOS[medio]
-            guion.append((f"FROM public.{vinc} WHERE", [tuple(esperado["filas"][vinc][0][c] for c in gp.COLUMNAS[vinc])]))
-            guion.append((f"FROM public.{tabla} WHERE", [tuple(esperado["filas"][tabla][0][c] for c in gp.COLUMNAS[tabla])]))
+            guion.append((f"FROM public.{vinc} WHERE", [tuple(esperado["filas"][vinc][0][c] for c in gp.COLUMNAS[vinc])] if esperado["filas"][vinc] else []))
+            guion.append((f"FROM public.{tabla} WHERE", [tuple(esperado["filas"][tabla][0][c] for c in gp.COLUMNAS[tabla])] if esperado["filas"][tabla] else []))
         guion += [("FROM public.asientos_contables WHERE", [tuple(esperado["filas"]["asientos_contables"][0][c] for c in gp.COLUMNAS["asientos_contables"])]),
                   ("FROM public.asientos_contables_movimientos WHERE",
                    [tuple(m[c] for c in gp.COLUMNAS["asientos_contables_movimientos"]) for m in esperado["movimientos"]]),

@@ -25,17 +25,18 @@ import garro_pagos as gp
 import garro_sync as g
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
-MEDIOS = {"efectivo": "efectivo_medio_de_pago", "transferencia": "movimientos_cuentas_bancarias"}
-VINCULOS = {"efectivo": "efectivo_medio_de_pago_en_pagos", "transferencia": "movimientos_cuenta_bancaria_en_pagos"}
+MEDIOS = {"efectivo": "efectivo_medio_de_pago", "transferencia": "movimientos_cuentas_bancarias", "otro": "otro_medio_de_pago"}
+VINCULOS = {"efectivo": "efectivo_medio_de_pago_en_pagos", "transferencia": "movimientos_cuenta_bancaria_en_pagos",
+            "otro": "otro_medio_de_pago_en_pagos"}
 # Claves foráneas hacia filas que el bot creó con otro número.
 CLAVES_ENTRE_FILAS = {"fk_id_pago", "fk_id_efectivo_medio_de_pago", "fk_id_movimiento_cuenta_bancaria", "fk_id_asiento_contable",
-                      "fk_id_comprobante_compra"}
+                      "fk_id_comprobante_compra", "fk_id_otro_medio_de_pago"}
 ESPERADAS = {
     "fk_id_operario", "fk_id_proveedor", "fec_pago", "fec_carga_pago", "nro_pago", "fecha", "fec_movimiento_cuenta_bancaria",
     "fec_asiento_contable", "nro_grupo_asiento_contable", "des_asiento_contable", "imp_efectivo_medio_de_pago",
-    "imp_movimiento_cuenta_bancaria",
+    "imp_movimiento_cuenta_bancaria", "imp_otro_medio_de_pago", "des_otro_medio_de_pago",
 }
-TEXTOS_LIBRES = {"nro_movimiento_cuenta_bancaria", "obs_movimiento_cuenta_bancaria", "obs_pago", "des_asiento_contable",
+TEXTOS_LIBRES = {"des_otro_medio_de_pago", "nro_movimiento_cuenta_bancaria", "obs_movimiento_cuenta_bancaria", "obs_pago", "des_asiento_contable",
                  "obs_asiento_contable_movimiento"}
 
 
@@ -64,7 +65,7 @@ def comparar(humano: dict, bot: dict) -> dict:
         if not pago["filas"].get("pagos"):
             problemas.append(f"No existe el pago de la {nombre}.")
         if not medios:
-            problemas.append(f"El pago de la {nombre} no tiene ningún medio de efectivo o transferencia con su vínculo.")
+            problemas.append(f"El pago de la {nombre} no tiene ningún medio (efectivo, transferencia u otro) con su vínculo.")
         for tabla in ("pagos", "asientos_contables", *MEDIOS.values(), *VINCULOS.values()):
             n = len(pago["filas"].get(tabla, []))
             if n > 1:
@@ -117,7 +118,16 @@ def comparar(humano: dict, bot: dict) -> dict:
         reglas = []
         reglas.append(("pagos", "fec_carga_pago >= fec_pago", pago["fec_carga_pago"] >= pago["fec_pago"]))
         for medio in medios_h:
+            vinculo = p["filas"][VINCULOS[medio]][0]
+            reglas.append((VINCULOS[medio], f"fk_id_caja == {gp.CAJA}", vinculo["fk_id_caja"] == gp.CAJA))
             fila = p["filas"][MEDIOS[medio]][0]
+            if medio == "otro":
+                d = fila["des_otro_medio_de_pago"]
+                reglas.append(("otro_medio_de_pago", "descripción de 1 a 200 caracteres, sin espacios en los bordes",
+                               isinstance(d, str) and d == d.strip() and 1 <= len(d) <= 200))
+                reglas.append(("asientos_contables_movimientos", f"haber a la cuenta {gp.CUENTA_OTRO}",
+                               any(m["es_haber"] and m["fk_id_plan_de_cuenta"] == gp.CUENTA_OTRO for m in p["movimientos"])))
+                continue
             columna = "fecha" if medio == "efectivo" else "fec_movimiento_cuenta_bancaria"
             reglas.append((MEDIOS[medio], f"{columna} == pagos.fec_pago", fila[columna] == pago["fec_pago"]))
         asiento = p["filas"]["asientos_contables"][0]

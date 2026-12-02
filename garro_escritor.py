@@ -540,6 +540,8 @@ def huella(cur, escrito: dict, tablas: tuple[str, ...] = TABLAS_ESCRITO) -> str:
     persona toca cualquiera en el programa, la huella cambia."""
     partes = []
     for tabla in tablas:
+        if tabla in gp.TABLAS_HUELLA_OPCIONALES and not escrito.get(tabla):
+            continue  # un pago escrito antes de que existieran estas tablas conserva su huella
         pk, *_ = COLUMNAS_TODAS[tabla]
         cur.execute(f'SELECT {", ".join(COLUMNAS_TODAS[tabla])} FROM public."{tabla}" WHERE {pk} = ANY(%s) ORDER BY {pk}',
                     (sorted(escrito[tabla]),))
@@ -734,10 +736,28 @@ _PAGOS_PARECIDOS = f"""
     FROM pagos AS p WHERE p.fk_id_proveedor = %s AND p.fec_pago::date BETWEEN %s AND %s ORDER BY 1"""
 _OTROS_MEDIOS_DEL_PAGO = """
     SELECT (SELECT count(*) FROM cheques_en_pagos WHERE fk_id_pago = %s)
-         + (SELECT count(*) FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago = %s)
+         + (SELECT count(*) FROM otro_medio_de_pago_en_pagos AS o WHERE o.fk_id_pago = %s AND o.id_otro_medio_de_pago_en_pago <> ALL(%s))
          + (SELECT count(*) FROM cheques_propios_en_pagos WHERE fk_id_pago = %s)
          + (SELECT count(*) FROM notas_creditos_compras_en_pagos WHERE fk_id_pago = %s)"""
-CLAVE_DEL_MEDIO = {"efectivo": "fk_id_efectivo_medio_de_pago", "transferencia": "fk_id_movimiento_cuenta_bancaria"}
+CLAVE_DEL_MEDIO = {"efectivo": "fk_id_efectivo_medio_de_pago", "transferencia": "fk_id_movimiento_cuenta_bancaria",
+                   "otro": "fk_id_otro_medio_de_pago"}
+_OTROS_MEDIOS_DEL_PROVEEDOR = """
+    SELECT p.id_pago, p.nro_pago, p.fec_pago, o.des_otro_medio_de_pago, o.imp_otro_medio_de_pago
+    FROM pagos AS p
+    JOIN otro_medio_de_pago_en_pagos AS op ON op.fk_id_pago = p.id_pago
+    JOIN otro_medio_de_pago AS o ON o.id_otro_medio_de_pago = op.fk_id_otro_medio_de_pago
+    WHERE p.fk_id_proveedor = %s AND p.fec_pago::date BETWEEN %s AND %s ORDER BY 1"""
+# Notas de crédito cargadas como comprobante cuyo saldo sigue sin aplicar: total menos lo imputado en pagos (el criterio
+# de los candidatos de la automática) y sin ninguna fila en notas_creditos_compras_en_pagos (así las aplica el programa).
+_NC_SIN_APLICAR = _COMPROBANTES_CON_SALDO + """ AND c.fk_id_tipo_comprobante_compra = ANY(%s)
+    AND NOT EXISTS (SELECT 1 FROM notas_creditos_compras_en_pagos AS n WHERE n.fk_id_comprobante_compra = c.id_comprobante_compra)
+    ORDER BY 1"""
+_NC_YA_CARGADA = """
+    SELECT id_comprobante_compra, fk_id_tipo_comprobante_compra, nro_suc_comprobante_compra, nro_comprobante_compra
+    FROM comprobantes_compras WHERE fk_id_proveedor = %s AND fk_id_tipo_comprobante_compra = ANY(%s)
+      AND nro_suc_comprobante_compra = %s AND nro_comprobante_compra = %s ORDER BY 1"""
+TIPOS_NC_REFERENCIA = (2, 4)
+DIAS_OTROS_MEDIOS = 180
 
 
 def _comprobante_con_saldo(fila) -> dict:
@@ -806,6 +826,16 @@ def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], 
         if len(filas) == 1:
             cuenta_proveedores, cuenta_efectivo = filas[0][0], filas[0][1]
 
+    # La cuenta del haber de «otro medio»; se exige solo en un pago que lo lleva.
+    cuenta_otro = None
+    cur.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'planes_de_cuentas_config' "
+                "AND column_name = 'fk_id_plan_de_cuenta_otro'")
+    if cur.fetchone() is not None:
+        cur.execute("SELECT fk_id_plan_de_cuenta_otro FROM planes_de_cuentas_config")
+        filas = cur.fetchall()
+        if len(filas) == 1:
+            cuenta_otro = filas[0][0]
+
     cur.execute("SELECT coalesce(max(nro_pago), 0) + 1 FROM pagos WHERE nro_suc_pago = %s", (gp.SUCURSAL,))
     siguiente_nro = cur.fetchone()[0]
 
@@ -818,7 +848,8 @@ def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], 
                        WHERE fec_asiento_contable >= %s AND fec_asiento_contable < %s""", (desde, hasta))
         siguiente_grupo = cur.fetchone()[0]
 
-    objetivo, candidatos, parecidos = None, [], []
+    objetivo, candidatos, parecidos, otros_medios, nc_pendientes, nc_cargada = None, [], [], [], [], None
+    con_otro = any(isinstance(m, dict) and m.get("medio") == "otro" for m in medios)
     if proveedor is not None:
         modo = (p.get("imputacion") or {}).get("modo") if isinstance(p.get("imputacion"), dict) else None
         if modo == "automatica":
@@ -842,11 +873,33 @@ def leer_referencias_pago(cur, propuesta, ahora: datetime, cfg: dict[str, str], 
             cur.execute(_PAGOS_PARECIDOS, (pid, fecha - timedelta(days=gp.DIAS_DUPLICADO), fecha + timedelta(days=gp.DIAS_DUPLICADO)))
             parecidos = [{"id": r[0], "nro": r[1], "fecha": r[2], "importe": None if r[3] is None else float(r[3])}
                          for r in cur.fetchall()]
+        if con_otro:
+            if fecha is not None:
+                cur.execute(_OTROS_MEDIOS_DEL_PROVEEDOR, (pid, fecha - timedelta(days=DIAS_OTROS_MEDIOS),
+                                                         fecha + timedelta(days=gp.DIAS_DUPLICADO_OTRO_IMPORTE)))
+                otros_medios = [{"id": r[0], "nro": r[1], "fecha": r[2], "descripcion": r[3],
+                                 "importe": None if r[4] is None else float(r[4])} for r in cur.fetchall()]
+            cur.execute("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = 'notas_creditos_compras_en_pagos'")
+            if cur.fetchone() is None:
+                raise ErrorEstructura("La base del programa no coincide con la receta: falta la tabla notas_creditos_compras_en_pagos.")
+            cur.execute(_NC_SIN_APLICAR, (pid, list(gp.TIPOS_NOTA_DE_CREDITO)))
+            nc_pendientes = [_comprobante_con_saldo(r) for r in cur.fetchall()]
+            try:
+                ref_nota = gp._referencia(p)
+            except gc.NoCargable:
+                ref_nota = None   # una referencia mal armada la rechaza el planificador
+            if ref_nota is not None and ref_nota[0] == "nota_credito":
+                cur.execute(_NC_YA_CARGADA, (pid, list(TIPOS_NC_REFERENCIA), ref_nota[1], ref_nota[2]))
+                filas = cur.fetchall()
+                if filas:
+                    nc_cargada = {"id": filas[0][0], "tipo": filas[0][1], "suc": filas[0][2], "nro": filas[0][3]}
     return gp.Referencias(
         proveedor=proveedor, operario_id=operario_id, caja=caja, cuenta_bancaria=cuenta, cuenta_proveedores=cuenta_proveedores,
         cuenta_efectivo=cuenta_efectivo, siguiente_nro_pago=None if siguiente_nro is None else int(siguiente_nro),
         siguiente_grupo=siguiente_grupo, objetivo=objetivo, candidatos=candidatos, pagos_parecidos=parecidos,
-        largos=dict(largos))
+        largos=dict(largos), cuenta_otro=cuenta_otro, otros_medios_recientes=otros_medios, nc_pendientes=nc_pendientes,
+        nc_cargada=nc_cargada)
 
 
 def escribir_pago(cur, plan: gp.Plan) -> dict:
@@ -884,6 +937,9 @@ def _ids_hijos_pago(cur, pago_id: int) -> dict[str, list[int]]:
     cur.execute("""SELECT id_movimiento_cuenta_bancaria_en_pago, fk_id_movimiento_cuenta_bancaria
                    FROM movimientos_cuenta_bancaria_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
     banco = cur.fetchall()
+    cur.execute("""SELECT id_otro_medio_de_pago_en_pago, fk_id_otro_medio_de_pago
+                   FROM otro_medio_de_pago_en_pagos WHERE fk_id_pago = %s""", (pago_id,))
+    otro = cur.fetchall()
     asientos = ids("SELECT id_asiento_contable FROM asientos_contables WHERE fk_id_pago = %s", pago_id)
     return {
         "pagos": ids("SELECT id_pago FROM pagos WHERE id_pago = %s", pago_id),
@@ -891,6 +947,8 @@ def _ids_hijos_pago(cur, pago_id: int) -> dict[str, list[int]]:
         "efectivo_medio_de_pago_en_pagos": sorted(r[0] for r in efectivo),
         "movimientos_cuentas_bancarias": sorted(r[1] for r in banco),
         "movimientos_cuenta_bancaria_en_pagos": sorted(r[0] for r in banco),
+        "otro_medio_de_pago": sorted(r[1] for r in otro),
+        "otro_medio_de_pago_en_pagos": sorted(r[0] for r in otro),
         "asientos_contables": asientos,
         "asientos_contables_movimientos": ids(
             "SELECT id_asiento_contable_movimiento FROM asientos_contables_movimientos WHERE fk_id_asiento_contable = ANY(%s)",
@@ -926,7 +984,7 @@ def verificar_pago(cur, plan: gp.Plan, escrito: dict) -> None:
             or len(escrito["asientos_contables_movimientos"]) != len(plan.asiento["movimientos"]):
         raise AssertionError("La cantidad de filas escritas no coincide con el plan.")
     usadas = {m["tabla"] for m in plan.medios}
-    for tabla in ("efectivo_medio_de_pago", "movimientos_cuentas_bancarias"):
+    for tabla in ("efectivo_medio_de_pago", "movimientos_cuentas_bancarias", "otro_medio_de_pago"):
         if tabla not in usadas and hijos[tabla]:
             raise AssertionError("Quedó escrito un medio de pago que el plan no tenía.")
 
@@ -965,7 +1023,7 @@ def verificar_pago(cur, plan: gp.Plan, escrito: dict) -> None:
             if int(imputado) > int(total) + 1:
                 raise AssertionError(f"Las imputaciones de pagos superan el total del comprobante {cid}.")
 
-    cur.execute(_OTROS_MEDIOS_DEL_PAGO, (pid,) * 4)
+    cur.execute(_OTROS_MEDIOS_DEL_PAGO, (pid, pid, escrito["otro_medio_de_pago_en_pagos"] or [0], pid, pid))
     if cur.fetchone()[0]:
         raise AssertionError("Del pago cuelga un cheque, otro medio o una nota de crédito que el plan no tenía.")
     cur.execute("SELECT count(*) FROM pagos WHERE nro_suc_pago = %s AND nro_pago = %s", (gp.SUCURSAL, plan.nro_pago))
@@ -1650,11 +1708,13 @@ def _normalizar_escrito(escrito: dict) -> dict:
         if len(salida["movimientos_fondos"]) != 1 or sorted((efectivo, banco)) != [[0, 0], [1, 1]]:
             raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene un único movimiento con un único medio.")
     elif clase == CLASE_PAGO:
-        efectivo, banco = len(salida["efectivo_medio_de_pago"]), len(salida["movimientos_cuentas_bancarias"])
-        if len(salida["pagos"]) != 1 or len(salida["asientos_contables"]) != 1 or not (efectivo or banco) or efectivo > 1 or banco > 1 \
+        efectivo, banco, otro = (len(salida[t]) for t in ("efectivo_medio_de_pago", "movimientos_cuentas_bancarias", "otro_medio_de_pago"))
+        if len(salida["pagos"]) != 1 or len(salida["asientos_contables"]) != 1 or not (efectivo or banco or otro) \
+                or efectivo > 1 or banco > 1 or otro > 1 \
                 or len(salida["efectivo_medio_de_pago_en_pagos"]) != efectivo \
                 or len(salida["movimientos_cuenta_bancaria_en_pagos"]) != banco \
-                or len(salida["asientos_contables_movimientos"]) != 1 + efectivo + banco:
+                or len(salida["otro_medio_de_pago_en_pagos"]) != otro \
+                or len(salida["asientos_contables_movimientos"]) != 1 + efectivo + banco + otro:
             raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene una única orden de pago con su asiento y sus medios.")
     elif len(salida["comprobantes_compras"]) != 1:
         raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene un único comprobante.")
@@ -1740,7 +1800,8 @@ def _filas_colgadas_movimiento(cur, escrito: dict) -> list[str]:
 # (nombre, es prefijo, tabla a la que apuntan).
 COLUMNAS_QUE_APUNTAN_PAGO = (("fk_id_pago", False, "pagos"), ("fk_id_asiento_contable", False, "asientos_contables"),
                              ("fk_id_efectivo_medio_de_pago", True, "efectivo_medio_de_pago"),
-                             ("fk_id_movimiento_cuenta_bancaria", True, "movimientos_cuentas_bancarias"))
+                             ("fk_id_movimiento_cuenta_bancaria", True, "movimientos_cuentas_bancarias"),
+                             ("fk_id_otro_medio_de_pago", True, "otro_medio_de_pago"))
 
 
 def _filas_colgadas_pago(cur, escrito: dict) -> list[str]:
@@ -1950,6 +2011,7 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
                 "cuenta_contable_del_banco_confirmada": rp.cuenta_bancaria is not None
                 and rp.cuenta_bancaria.get("plan") in gp.PLANES_BANCO_CONFIRMADOS,
                 "cuentas_de_configuracion": (rp.cuenta_proveedores, rp.cuenta_efectivo) == (gp.CUENTA_PROVEEDORES, gp.CUENTA_EFECTIVO),
+                "cuenta_otro": rp.cuenta_otro == gp.CUENTA_OTRO,
                 "proximo_numero": rp.siguiente_nro_pago}}
 
 

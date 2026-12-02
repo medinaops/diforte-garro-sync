@@ -3,14 +3,17 @@
 Decide QUÉ filas habría que escribir para una orden de pago aprobada, igual que las escribe el programa cuando una
 persona la carga a mano. Puro: no abre conexiones ni escribe nada (lo usa `garro_escritor.py`).
 
-Alcance: pagos en pesos en efectivo (caja 1) y/o por transferencia (cuenta bancaria 11), de uno o dos medios. La
-imputación es `comprobante` (a ESA factura) o `automatica` (la regla del programa: el comprobante más viejo primero);
+Alcance: pagos en pesos en efectivo (caja 1) y/o por transferencia (cuenta bancaria 11), de uno o dos medios, o con
+«otro medio» (notas de crédito de proveedores, como las carga Administración), que va solo y siempre con imputación
+automática. La imputación es `comprobante` (a ESA factura) o `automatica` (la regla del programa: el comprobante más viejo primero);
 `a_cuenta` está en el contrato pero no está habilitada. Lo que no está confirmado, no se carga: se levanta
 `NoCargable` con un código estable y el pago queda para cargar a mano.
 
 Contrato de la propuesta (`payload.propuesta`):
     clase "pago", proveedor_garro {id}, importe, fecha AAAA-MM-DD, caja 1,
-    medios [{medio: "efectivo", importe} | {medio: "transferencia", importe, cuenta_bancaria_id: 11}],
+    medios [{medio: "efectivo", importe} | {medio: "transferencia", importe, cuenta_bancaria_id: 11}
+            | {medio: "otro", importe, descripcion}  (solo, y con imputacion automatica)],
+    referencia? {tipo: "nota_credito" | "recibo", punto_venta, numero} (con otro medio: para detectar repetidos),
     imputacion {modo: "comprobante", comprobante_id? | origen_compra? ("n8n:<n>" con sufijo opcional ":[a-z]+", solo con dependencia)} | {modo: "automatica"},
     confirmar_duplicado (true solo si la persona dijo que igual se carga), requiere_revision (false).
 """
@@ -18,8 +21,9 @@ Contrato de la propuesta (`payload.propuesta`):
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 import garro_cargas as gc
@@ -36,11 +40,13 @@ CUENTA_BANCARIA = 11
 CUENTAS_BANCARIAS_HABILITADAS = (CUENTA_BANCARIA,)
 MONEDA_PESOS = 1
 TIPO_MOVIMIENTO_BANCARIO = "TRANSFERENCIA BANCARIA"
-MEDIOS = ("efectivo", "transferencia")
+MEDIOS = ("efectivo", "transferencia", "otro")
 MODOS = ("comprobante", "automatica")
 # Cuentas contables de la configuración del programa, confirmadas contra 78 asientos reales: si cambian, frena.
 CUENTA_PROVEEDORES = 89
 CUENTA_EFECTIVO = 4
+# Haber de un pago con «otro medio» (`planes_de_cuentas_config.fk_id_plan_de_cuenta_otro`), confirmado contra 7 asientos reales.
+CUENTA_OTRO = 198
 # Cuenta contable de la cuenta bancaria 11 (hoy la 109 «A.R.T. A PAGAR»): si la configuración cambia, frena.
 PLANES_BANCO_CONFIRMADOS = (109,)
 
@@ -51,6 +57,15 @@ IVA_FACTOR = 1.21
 SALDO_INFIMO = 0.46
 TOLERANCIA_DUPLICADO = 1.0
 DIAS_DUPLICADO = 2
+# Repetidos de un pago con otro medio: la descripción que nombra la misma nota (pv-nro) en estos días, o el mismo importe.
+DIAS_DUPLICADO_OTRO_DESCRIPCION = 180
+DIAS_DUPLICADO_OTRO_IMPORTE = 30
+REFERENCIAS_TIPOS = ("nota_credito", "recibo")
+LARGO_DESCRIPCION_OTRO = "otro_medio_de_pago.des_otro_medio_de_pago"
+LARGO_DESCRIPCION_OTRO_DEFECTO = 200
+# Una nota de crédito cargada como comprobante con más saldo sin aplicar que esto frena el pago con otro medio.
+TOLERANCIA_NC_PENDIENTE = 1.0
+RE_NUMERO_DE_NOTA = re.compile(r"(?<!\d)(\d+)\s*-\s*(\d+)(?!\d)")
 # Estados de la carga de la compra de la que depende el pago.
 DEPENDENCIA_OK = ("cargada", "simulada")
 RE_ORIGEN_COMPRA = re.compile(r"n8n:[0-9]+(:[a-z]+)?")
@@ -69,6 +84,10 @@ COLUMNAS = {
     "efectivo_medio_de_pago": gm.COLUMNAS["efectivo_medio_de_pago"],
     "efectivo_medio_de_pago_en_pagos": (
         "id_efectivo_medio_de_pago_en_pago", "fk_id_pago", "fk_id_efectivo_medio_de_pago", "fk_id_caja",
+    ),
+    "otro_medio_de_pago": ("id_otro_medio_de_pago", "des_otro_medio_de_pago", "imp_otro_medio_de_pago"),
+    "otro_medio_de_pago_en_pagos": (
+        "id_otro_medio_de_pago_en_pago", "fk_id_pago", "fk_id_otro_medio_de_pago", "fk_id_caja",
     ),
     "movimientos_cuentas_bancarias": gm.COLUMNAS["movimientos_cuentas_bancarias"],
     "movimientos_cuenta_bancaria_en_pagos": (
@@ -93,6 +112,10 @@ TIPOS = {
         "id_movimiento_cuenta_bancaria_en_pago": _I, "fk_id_pago": _I, "fk_id_movimiento_cuenta_bancaria": _I,
         "fk_id_caja": _I,
     },
+    "otro_medio_de_pago": {"id_otro_medio_de_pago": _I, "des_otro_medio_de_pago": _V, "imp_otro_medio_de_pago": _D},
+    "otro_medio_de_pago_en_pagos": {
+        "id_otro_medio_de_pago_en_pago": _I, "fk_id_pago": _I, "fk_id_otro_medio_de_pago": _I, "fk_id_caja": _I,
+    },
     "asientos_contables": gc.TIPOS["asientos_contables"],
     "asientos_contables_movimientos": gc.TIPOS["asientos_contables_movimientos"],
     "pagos_en_comprobantes_compras": gc.TIPOS["pagos_en_comprobantes_compras"],
@@ -102,13 +125,17 @@ TIPOS = {
 TABLAS_MEDIO = {
     "efectivo": ("efectivo_medio_de_pago", "efectivo_medio_de_pago_en_pagos"),
     "transferencia": ("movimientos_cuentas_bancarias", "movimientos_cuenta_bancaria_en_pagos"),
+    "otro": ("otro_medio_de_pago", "otro_medio_de_pago_en_pagos"),
 }
 # Orden de escritura (el de borrado es el inverso): el pago primero, las imputaciones al final.
 TABLAS_ESCRITO = (
     "pagos", "efectivo_medio_de_pago", "efectivo_medio_de_pago_en_pagos", "movimientos_cuentas_bancarias",
-    "movimientos_cuenta_bancaria_en_pagos", "asientos_contables", "asientos_contables_movimientos",
-    "pagos_en_comprobantes_compras",
+    "movimientos_cuenta_bancaria_en_pagos", "otro_medio_de_pago", "otro_medio_de_pago_en_pagos",
+    "asientos_contables", "asientos_contables_movimientos", "pagos_en_comprobantes_compras",
 )
+# Tablas que no entran a la huella de lo escrito si no tienen ids: así la huella de un pago escrito con v1.11 (que no las
+# conocía) sigue siendo la misma.
+TABLAS_HUELLA_OPCIONALES = ("otro_medio_de_pago", "otro_medio_de_pago_en_pagos")
 
 
 class PagoNoCargable(NoCargable):
@@ -135,6 +162,10 @@ class Referencias:
     candidatos: list[dict] = field(default_factory=list)       # automática: {id, fecha, tipo, suc, nro, saldo}
     pagos_parecidos: list[dict] = field(default_factory=list)  # del proveedor: {id, nro, fecha, importe}
     largos: dict[str, int | None] = field(default_factory=dict)  # «tabla.columna» -> largo máximo
+    cuenta_otro: int | None = None     # configuración contable (hoy 198); solo se exige en un pago con otro medio
+    otros_medios_recientes: list[dict] = field(default_factory=list)  # del proveedor: {id, nro, fecha, descripcion, importe}
+    nc_pendientes: list[dict] = field(default_factory=list)    # NC cargadas como comprobante con saldo sin aplicar: {id, tipo, suc, nro, saldo}
+    nc_cargada: dict | None = None     # la NC de la referencia, si ya existe como comprobante: {id, tipo, suc, nro}
 
 
 @dataclass
@@ -158,7 +189,8 @@ class Plan:
             "receta": VERSION_RECETA, "clase": CLASE, "modo": self.modo, "importe": r2(self.importe),
             "fecha": self.fecha.isoformat(), "nro_pago": numero_lindo(SUCURSAL, self.nro_pago),
             "proveedor_id": self.proveedor_id,
-            "medios": [{"medio": m["medio"], "importe": r2(m["importe"])} for m in self.medios],
+            "medios": [{"medio": m["medio"], "importe": r2(m["importe"]),
+                        **({"descripcion": m["descripcion"]} if m.get("descripcion") is not None else {})} for m in self.medios],
             "asiento": True,
             "imputaciones": [{"comprobante": i["fk_id_comprobante_compra"], "importe": r2(i["imp_pago_en_comprobante_compra"])}
                              for i in self.imputaciones],
@@ -219,18 +251,30 @@ def imputar_automatica(importe: float, candidatos: list[dict]) -> list[tuple[int
     return [(c["id"], imputado[c["id"]] / 100) for c in elegibles if c["id"] in imputado]
 
 
-def _validar_medios(p: dict, ref: Referencias) -> tuple[float, list[tuple[str, float]]]:
+def _validar_descripcion_otro(m: dict, ref: Referencias) -> str:
+    """La descripción del otro medio se escribe tal cual: no se recorta ni se limpia, si no cabe se rechaza."""
+    d = m.get("descripcion")
+    largo = ref.largos.get(LARGO_DESCRIPCION_OTRO) or LARGO_DESCRIPCION_OTRO_DEFECTO
+    if not isinstance(d, str) or d != d.strip() or not 1 <= len(d) <= largo or any(unicodedata.category(c) == "Cc" for c in d):
+        raise NoCargable("descripcion_otro", f"La descripción del otro medio tiene que ser un texto de 1 a {largo} caracteres, "
+                                             "sin espacios en los bordes ni caracteres de control.")
+    return d
+
+
+def _validar_medios(p: dict, ref: Referencias) -> tuple[float, list[tuple[str, float, str | None]]]:
     importe = _importe_valido(p.get("importe"))
     if importe is None:
         raise NoCargable("importe", "El importe tiene que ser mayor que cero, a centavos y razonable.")
     medios = p.get("medios")
     if not isinstance(medios, list) or not 1 <= len(medios) <= len(MEDIOS) or not all(isinstance(m, dict) for m in medios):
-        raise NoCargable("medios", "El pago tiene que traer uno o dos medios: efectivo y/o transferencia.")
+        raise NoCargable("medios", "El pago tiene que traer uno o dos medios: efectivo y/o transferencia, o un otro medio solo.")
     vistos = [m.get("medio") for m in medios]
     if any(v not in MEDIOS for v in vistos):
-        raise NoCargable("medio_no_habilitado", "Solo se cargan pagos en efectivo o por transferencia.")
+        raise NoCargable("medio_no_habilitado", "Solo se cargan pagos en efectivo, por transferencia o con otro medio.")
     if len(set(vistos)) != len(vistos):
         raise NoCargable("medios", "No puede haber dos veces el mismo medio en un pago.")
+    if "otro" in vistos and len(vistos) > 1:
+        raise NoCargable("otro_solo", "El otro medio se carga solo: no se combina con efectivo ni con transferencia.")
     if _entero(p.get("caja")) != CAJA or ref.caja is None or ref.caja.get("id") != CAJA or ref.caja.get("habilitada") is not True:
         raise NoCargable("caja_invalida", f"La caja tiene que ser la {CAJA} y estar habilitada en el programa.")
     salida = []
@@ -238,9 +282,14 @@ def _validar_medios(p: dict, ref: Referencias) -> tuple[float, list[tuple[str, f
         imp = _importe_valido(m.get("importe"))
         if imp is None:
             raise NoCargable("importe", "El importe de cada medio tiene que ser mayor que cero, a centavos y razonable.")
+        descripcion = None
         if m["medio"] == "efectivo":
             if m.get("cuenta_bancaria_id") is not None:
                 raise NoCargable("cuenta_invalida", "Un pago en efectivo no lleva cuenta bancaria.")
+        elif m["medio"] == "otro":
+            if m.get("cuenta_bancaria_id") is not None:
+                raise NoCargable("cuenta_invalida", "Un pago con otro medio no lleva cuenta bancaria.")
+            descripcion = _validar_descripcion_otro(m, ref)
         else:
             c = ref.cuenta_bancaria
             cuenta_id = _entero(m.get("cuenta_bancaria_id"))
@@ -250,12 +299,61 @@ def _validar_medios(p: dict, ref: Referencias) -> tuple[float, list[tuple[str, f
             if c.get("plan") not in PLANES_BANCO_CONFIRMADOS:
                 raise NoCargable("cuenta_contable_banco", "La cuenta contable de la cuenta bancaria no es la confirmada: "
                                                           "se carga a mano.")
-        salida.append((m["medio"], imp))
-    if sum(_cent(i) for _, i in salida) != _cent(importe):
+        salida.append((m["medio"], imp, descripcion))
+    if sum(_cent(i) for _, i, _ in salida) != _cent(importe):
         raise NoCargable("importe", "Los medios no suman el importe del pago.")
     # Efectivo antes que transferencia: es el orden de los haberes del asiento en los pagos mixtos reales.
     salida.sort(key=lambda x: MEDIOS.index(x[0]))
     return importe, salida
+
+
+def _referencia(p: dict) -> tuple[str, int, int] | None:
+    """La `referencia` de la propuesta (tipo, punto de venta, número) o None si no la trae; si viene mal, `referencia`."""
+    r = p.get("referencia")
+    if r is None:
+        return None
+    pv, nro = (_entero(r.get(k)) for k in ("punto_venta", "numero")) if isinstance(r, dict) else (None, None)
+    if not isinstance(r, dict) or r.get("tipo") not in REFERENCIAS_TIPOS or pv is None or nro is None or pv < 1 or nro < 1:
+        raise NoCargable("referencia", "La referencia tiene que decir el tipo (nota_credito o recibo), el punto de venta y el número.")
+    return r["tipo"], pv, nro
+
+
+def _numeros_de_la_descripcion(texto) -> set[tuple[int, int]]:
+    """Los «pv-nro» que nombra una descripción, sin ceros a la izquierda ni espacios («NC 0009 - 00000990» es 9-990)."""
+    return {(int(a), int(b)) for a, b in RE_NUMERO_DE_NOTA.findall(str(texto or ""))}
+
+
+def _fecha_de_la_propuesta(p: dict) -> date | None:
+    f = p.get("fecha")
+    if isinstance(f, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", f):
+        try:
+            return date.fromisoformat(f)
+        except ValueError:
+            return None
+    return None
+
+
+def _buscar_duplicado_otro(propuesta: dict, ref: Referencias) -> dict | None:
+    """El otro medio parecido más reciente del proveedor: una descripción que nombra el mismo pv-nro de la referencia en los
+    últimos 180 días (otro punto de venta con el mismo número no cuenta), o el mismo importe (a menos de $1) con otro medio
+    a ±30 días. Devuelve {id, nro, fecha, importe, motivo} o None."""
+    fecha, importe = _fecha_de_la_propuesta(propuesta), _importe_valido(propuesta.get("importe"))
+    if fecha is None or importe is None:
+        return None
+    r = _referencia(propuesta)
+    encontrados = []
+    for e in ref.otros_medios_recientes:
+        f, imp = _dia(e.get("fecha")), _numero(e.get("importe"))
+        if f is None:
+            continue
+        dias = abs((f - fecha).days)
+        por_numero = r is not None and dias <= DIAS_DUPLICADO_OTRO_DESCRIPCION \
+            and (r[1], r[2]) in _numeros_de_la_descripcion(e.get("descripcion"))
+        por_importe = imp is not None and abs(imp - importe) <= TOLERANCIA_DUPLICADO + 1e-9 and dias <= DIAS_DUPLICADO_OTRO_IMPORTE
+        if por_numero or por_importe:
+            encontrados.append({"id": e.get("id"), "nro": e.get("nro"), "fecha": f.isoformat(),
+                                "importe": None if imp is None else r2(imp), "motivo": "numero" if por_numero else "importe"})
+    return max(encontrados, key=lambda e: (e["motivo"] == "numero", e["fecha"], e["id"] or 0)) if encontrados else None
 
 
 def _buscar_duplicado(importe: float, fecha: date, ref: Referencias) -> dict | None:
@@ -329,6 +427,13 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
         raise NoCargable("referencia_distinta", "El proveedor encontrado en el programa no es el de la propuesta.")
 
     importe, medios = _validar_medios(p, ref)
+    con_otro = medios[0][0] == "otro"
+    if con_otro:
+        imp_p = p.get("imputacion")
+        if not isinstance(imp_p, dict) or imp_p.get("modo") == "comprobante" or imp_p.get("origen_compra") is not None:
+            raise NoCargable("imputacion_otro", "Un pago con otro medio se imputa siempre de forma automática: no a un "
+                                                "comprobante ni a una compra.")
+        _referencia(p)
     if total_pesos is not None and (_numero(total_pesos) is None or r2(_numero(total_pesos)) != importe):
         raise NoCargable("importe", "El total de la carga no coincide con el importe del pago.")
 
@@ -345,16 +450,27 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
 
     if (ref.cuenta_proveedores, ref.cuenta_efectivo) != (CUENTA_PROVEEDORES, CUENTA_EFECTIVO):
         raise NoCargable("config_contable", "La configuración contable (cuentas de proveedores y de efectivo) no es la confirmada.")
+    if con_otro and ref.cuenta_otro != CUENTA_OTRO:
+        raise NoCargable("config_contable", f"La cuenta contable de «otro medio» de la configuración no es la confirmada ({CUENTA_OTRO}).")
     nro = _entero(ref.siguiente_nro_pago)
     if nro is None or nro < 1:
         raise NoCargable("sin_numero", "No se pudo calcular el número de la orden de pago.")
     if ref.siguiente_grupo is None:
         raise NoCargable("sin_grupo", "No se pudo calcular el número de asiento del mes.")
 
+    if con_otro:
+        if ref.nc_cargada is not None:
+            raise PagoNoCargable("nc_ya_cargada_como_comprobante", "Esa nota de crédito ya está cargada como comprobante de compra: "
+                                                                   "no se carga también como pago.", dict(ref.nc_cargada))
+        pendientes = [c for c in ref.nc_pendientes if abs(_numero(c.get("saldo")) or 0) > TOLERANCIA_NC_PENDIENTE]
+        if pendientes:
+            raise PagoNoCargable("nc_comprobante_pendiente", "El proveedor tiene notas de crédito cargadas como comprobante con "
+                                                             "saldo sin aplicar: se resuelve a mano.", {"comprobantes": pendientes})
+
     modo, imputado_filas = _imputar(p, importe, ref, dependencia)
     avisos: list[str] = []
 
-    duplicado = _buscar_duplicado(importe, fecha, ref)
+    duplicado = (_buscar_duplicado_otro(p, ref) if con_otro else None) or _buscar_duplicado(importe, fecha, ref)
     if duplicado is not None:
         if p.get("confirmar_duplicado") is not True:
             raise PagoNoCargable(
@@ -372,12 +488,15 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
     }
 
     filas_medios, haberes = [], []
-    for medio, imp in medios:
+    for medio, imp, descripcion in medios:
         tabla, vinculo = TABLAS_MEDIO[medio]
         if medio == "efectivo":
             fila = {"imp_efectivo_medio_de_pago": imp, "imp_equivalente_peso": 1, "fk_id_moneda": MONEDA_PESOS,
                     "fecha": momento, "fk_id_caja": CAJA, "es_ctacte": True}
             cuenta = ref.cuenta_efectivo
+        elif medio == "otro":
+            fila = {"des_otro_medio_de_pago": descripcion, "imp_otro_medio_de_pago": imp}
+            cuenta = ref.cuenta_otro
         else:
             fila = {"nro_movimiento_cuenta_bancaria": "", "imp_movimiento_cuenta_bancaria": imp,
                     "obs_movimiento_cuenta_bancaria": "", "fec_movimiento_cuenta_bancaria": momento,
@@ -385,7 +504,7 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime, total_pesos=N
                     "fec_visado_movimiento_cuenta_bancaria": None, "tipo_movimiento_cuenta_bancaria": TIPO_MOVIMIENTO_BANCARIO}
             cuenta = ref.cuenta_bancaria["plan"]
         filas_medios.append({"medio": medio, "importe": imp, "tabla": tabla, "tabla_vinculo": vinculo, "fila": fila,
-                             "vinculo": {"fk_id_caja": CAJA}})
+                             "vinculo": {"fk_id_caja": CAJA}, **({"descripcion": descripcion} if medio == "otro" else {})})
         haberes.append({"es_debe": False, "es_haber": True, "fk_id_plan_de_cuenta": cuenta,
                         "imp_asiento_contable_movimiento": imp, "obs_asiento_contable_movimiento": ""})
 
