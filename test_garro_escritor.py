@@ -1058,5 +1058,79 @@ class InsertarMovimientos(Base):
             ge._insertar(cur, "efectivo_medio_de_pago_en_movimientos_fondos", {"fk_id_caja": 1}, fk_id_movimiento_fondo=3)
 
 
+class PagosConNotaDeCredito(unittest.TestCase):
+    """v1.12.1: un pago con nota de crédito aplicada frena la Factura A solo si, contando la nota entera, le puede quedar saldo."""
+
+    def test_saldado_no_frena(self):
+        # El caso real (10/12/2026): un pago que es solo una NC aplicada entera a una factura → resto 0.
+        self.assertEqual(ge.pagos_con_nc_saldados([(848, 1, 1, 0, 0)]), {848})
+
+    def test_un_centavo_o_negativo_se_toma_como_saldado(self):
+        self.assertEqual(ge.pagos_con_nc_saldados([(1, 1, 1, 0, 1), (2, 2, 2, 0, -500)]), {1, 2})
+
+    def test_sin_pagos_con_nc_no_hay_nada(self):
+        self.assertEqual(ge.pagos_con_nc_saldados([]), set())
+
+    def test_con_saldo_frena(self):
+        for resto in (2, 100, 8946135):
+            with self.subTest(resto=resto), self.assertRaises(gc.NoCargable) as e:
+                ge.pagos_con_nc_saldados([(848, 1, 1, 0, 0), (900, 1, 1, 0, resto)])
+            self.assertEqual(e.exception.codigo, "medios_sin_contemplar")
+
+    def test_nota_que_no_esta_o_en_cero_frena(self):
+        # Una nota que no se encuentra, o cuyo total calculado da cero, podría estar subcontada: el tope no es seguro.
+        for fila in ((5, 2, 1, 0, 0), (5, 1, 0, 0, 0), (5, 1, 1, 1, -100)):
+            with self.subTest(fila=fila), self.assertRaises(gc.NoCargable):
+                ge.pagos_con_nc_saldados([fila])
+
+    def test_la_consulta_cuenta_cada_nota_entera_solo_del_proveedor(self):
+        q = " ".join(ge._PAGOS_CON_NC.split())
+        self.assertIn("JOIN pagos AS pn ON pn.id_pago = n.fk_id_pago AND pn.fk_id_proveedor = %s", q)
+        self.assertIn("LEFT JOIN comprobantes_compras AS c ON c.id_comprobante_compra = n.fk_id_comprobante_compra", q)
+        self.assertIn("abs(round((", q)  # el valor absoluto va nota por nota, antes de sumar
+        self.assertIn("coalesce(cent, 0) = 0) AS en_cero", q)
+        self.assertIn("+ nc.cent -", q)
+        self.assertEqual(q.count("%s"), 1)
+
+
+class ReferenciasConNotaDeCredito(unittest.TestCase):
+    """leer_referencias de punta a punta con un cursor de guion: qué pagos a cuenta salen y cuándo frena."""
+
+    def leer(self, pagos_con_nc, pagos):
+        guion = [  # las consultas largas primero: la de notas contiene «FROM regimenes_especiales…» y «FROM pagos»
+            ("WITH nc_fila AS", pagos_con_nc),
+            ("WITH medios AS", pagos),
+            ("FROM proveedores", [(500, "30555123481", "PROVEEDOR DE PRUEBA SA", None, True)]),
+            ("FROM tipos_comprobantes_compras", [(1, "Factura A", True)]),
+            ("FROM operarios", [(77,)]),
+            ("FROM planes_de_cuentas_config", [(89, 4)]),
+            ("FROM planes_de_cuentas", []),
+            ("FROM cuentas_imputacion_items_compras", []),
+            ("FROM regimenes_especiales", []),
+            ("AND nro_comprobante_compra = %s", []),
+            ("max(nro_grupo_asiento_contable)", [(301,)]),
+            ("relname = ANY", []),
+            ("relname = 'notas_creditos_compras_en_pagos'", [(1,)]),
+        ]
+        cur = CursorGuion(guion)
+        prop = {"tipo_garro_id": 1, "cuit": "30-55512348-1", "punto_venta": 7, "numero": 4521, "fecha": "2026-11-20"}
+        return ge.leer_referencias(cur, prop, datetime(2026, 12, 10, 12), {}, {}), cur
+
+    def test_sin_notas_salen_los_pagos_con_resto(self):
+        ref, cur = self.leer([], [(10, datetime(2026, 11, 1), 500.0), (11, datetime(2026, 11, 2), 0)])
+        self.assertEqual([x["id"] for x in ref.pagos_a_cuenta], [10])
+        self.assertIn((500,), [c[1] for c in cur.consultas if "WITH nc_fila AS" in c[0]])
+
+    def test_pago_con_nota_saldado_no_frena_ni_se_imputa(self):
+        ref, cur = self.leer([(848, 1, 1, 0, 0)], [(848, datetime(2026, 4, 14), -89461.35), (10, datetime(2026, 11, 1), 500.0)])
+        self.assertEqual([x["id"] for x in ref.pagos_a_cuenta], [10])
+        self.assertEqual(sum("WITH nc_fila AS" in c[0] for c in cur.consultas), 1)
+
+    def test_pago_con_nota_y_saldo_frena(self):
+        with self.assertRaises(gc.NoCargable) as e:
+            self.leer([(848, 1, 1, 0, 2000)], [(848, datetime(2026, 4, 14), 0)])
+        self.assertEqual(e.exception.codigo, "medios_sin_contemplar")
+
+
 if __name__ == "__main__":
     unittest.main()

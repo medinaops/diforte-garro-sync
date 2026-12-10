@@ -327,16 +327,12 @@ def leer_referencias(cur, propuesta, ahora: datetime, cfg: dict[str, str], largo
                     "WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = 'notas_creditos_compras_en_pagos'")
         if cur.fetchone() is None:
             raise ErrorEstructura("La base del programa no coincide con la receta: falta la tabla notas_creditos_compras_en_pagos.")
-        cur.execute("""SELECT count(*) FROM notas_creditos_compras_en_pagos AS n
-                       JOIN pagos AS p ON p.id_pago = n.fk_id_pago WHERE p.fk_id_proveedor = %s""", (unico["id"],))
-        if cur.fetchone()[0]:
-            raise gc.NoCargable("medios_sin_contemplar",
-                                "El proveedor tiene pagos con notas de crédito aplicadas, que la carga no contempla: "
-                                "los restos de los pagos saldrían mal.")
+        cur.execute(_PAGOS_CON_NC, (unico["id"],))
+        con_nc = pagos_con_nc_saldados(cur.fetchall())
         cur.execute(_PAGOS_DEL_PROVEEDOR, (unico["id"],))
         for pago, fec_pago, resto in cur.fetchall():
             resto = gc.r2(float(resto))
-            if resto > 0:
+            if resto > 0 and pago not in con_nc:
                 pagos_a_cuenta.append({"id": pago, "fecha": fec_pago, "resto": resto})
 
     return gc.Referencias(
@@ -729,6 +725,54 @@ _COMPROBANTES_CON_SALDO = f"""
            c.nro_comprobante_compra, {_TOTAL_COMPLETO_CENTAVOS}, {_IMPUTADO_CENTAVOS}
     FROM comprobantes_compras AS c
     WHERE c.estado_comprobante_compra = 'activo' AND c.genera_cta_cte IS TRUE AND c.fk_id_proveedor = %s"""
+# Pagos del proveedor con notas de crédito (cargadas como comprobante) aplicadas (v1.12.1). Esa tabla no tiene importe: cada
+# nota entra ENTERA (su total en valor absoluto: el programa la guarda en negativo) como tope de lo que pudo aportar al pago.
+# Resto en centavos = medios + notas − imputado. Antes cualquier fila frenaba para siempre todas las Facturas A del proveedor,
+# aunque el pago estuviera imputado entero. Una nota con total calculado en cero (renglones sin importe o con datos nulos)
+# podría estar subcontada: frena.
+_PAGOS_CON_NC = f"""
+    WITH nc_fila AS (
+      SELECT n.fk_id_pago AS pago, c.id_comprobante_compra AS cid, abs({_TOTAL_COMPLETO_CENTAVOS}) AS cent
+      FROM notas_creditos_compras_en_pagos AS n
+      JOIN pagos AS pn ON pn.id_pago = n.fk_id_pago AND pn.fk_id_proveedor = %s
+      LEFT JOIN comprobantes_compras AS c ON c.id_comprobante_compra = n.fk_id_comprobante_compra
+    ), nc AS (
+      SELECT pago, count(*) AS filas, count(cid) AS encontradas,
+             count(*) FILTER (WHERE cid IS NOT NULL AND coalesce(cent, 0) = 0) AS en_cero,
+             coalesce(sum(cent), 0) AS cent
+      FROM nc_fila GROUP BY 1
+    ), medios AS (
+      SELECT m.pago, sum(m.imp) AS imp FROM ({_MEDIOS_DE_PAGO}) AS m GROUP BY 1
+    ), imputado AS (
+      SELECT x.fk_id_pago AS pago, sum(x.imp_pago_en_comprobante_compra)::numeric AS imp
+      FROM pagos_en_comprobantes_compras AS x GROUP BY 1
+    )
+    SELECT p.id_pago, nc.filas, nc.encontradas, nc.en_cero,
+           round(coalesce(medios.imp, 0) * 100) + nc.cent - round(coalesce(imputado.imp, 0) * 100)
+    FROM pagos AS p
+    JOIN nc ON nc.pago = p.id_pago
+    LEFT JOIN medios ON medios.pago = p.id_pago
+    LEFT JOIN imputado ON imputado.pago = p.id_pago
+    ORDER BY 1
+"""
+# Lo que Garro ignora al imputar (un resto de 1 centavo; ver la receta y RESTO_DESPRECIABLE).
+CENTAVOS_IGNORADOS_NC = 1
+
+
+def pagos_con_nc_saldados(filas) -> set:
+    """Ids de los pagos con notas de crédito aplicadas que, aun contando cada nota entera, ya están imputados completos: no
+    pueden aplicarse a la factura nueva. Si a alguno le puede quedar saldo, o una nota no se encuentra o da total cero, el
+    resto real no se sabe: se frena como antes."""
+    saldados = set()
+    for pago, filas_nc, encontradas, en_cero, resto_cent in filas:
+        if encontradas != filas_nc or en_cero or resto_cent is None or int(resto_cent) > CENTAVOS_IGNORADOS_NC:
+            raise gc.NoCargable("medios_sin_contemplar",
+                                "El proveedor tiene un pago con una nota de crédito aplicada que todavía puede tener saldo, "
+                                "y la carga no sabe repartirlo: se carga a mano.")
+        saldados.add(pago)
+    return saldados
+
+
 _COMPROBANTES_POR_ID = f"""
     SELECT c.id_comprobante_compra, c.fec_comprobante_compra, c.fk_id_tipo_comprobante_compra, c.nro_suc_comprobante_compra,
            c.nro_comprobante_compra, {_TOTAL_COMPLETO_CENTAVOS}, {_IMPUTADO_CENTAVOS}
