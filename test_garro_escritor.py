@@ -1088,9 +1088,34 @@ class PagosConNotaDeCredito(unittest.TestCase):
         self.assertIn("JOIN pagos AS pn ON pn.id_pago = n.fk_id_pago AND pn.fk_id_proveedor = %s", q)
         self.assertIn("LEFT JOIN comprobantes_compras AS c ON c.id_comprobante_compra = n.fk_id_comprobante_compra", q)
         self.assertIn("abs(round((", q)  # el valor absoluto va nota por nota, antes de sumar
-        self.assertIn("coalesce(cent, 0) = 0) AS en_cero", q)
+        self.assertIn("sum(CASE WHEN cid IS NOT NULL AND coalesce(cent, 0) = 0 THEN 1 ELSE 0 END) AS en_cero", q)
         self.assertIn("+ nc.cent -", q)
         self.assertEqual(q.count("%s"), 1)
+
+
+class SintaxisPostgres93(unittest.TestCase):
+    """Garro es PostgreSQL 9.3.1. La copia de Supabase es moderna, así que una consulta probada ahí puede fallar en Garro
+    (v1.12.1 salió con `count(*) FILTER (WHERE …)`, de la 9.4, y la primera carga dio SyntaxError). Toda constante SQL de
+    los módulos que consultan Garro queda revisada contra lo que la 9.3 no tiene."""
+
+    NO_93 = ("FILTER (", "ON CONFLICT", "to_regclass", "GROUPING SETS", "TABLESAMPLE", "SKIP LOCKED", "ROWS FROM",
+             "jsonb_", "::jsonb", "CUBE (", "ROLLUP (")
+
+    def test_las_consultas_a_garro_no_usan_sintaxis_posterior_a_93(self):
+        import garro_cargas, garro_movimientos, garro_pagos
+        problemas = []
+        for mod in (ge, garro_pagos, garro_movimientos, garro_cargas):
+            for nombre, valor in vars(mod).items():
+                if not isinstance(valor, str) or not any(k in valor.upper() for k in ("SELECT ", "INSERT ", "UPDATE ", "DELETE ")):
+                    continue
+                for prohibido in self.NO_93:
+                    if prohibido.upper() in valor.upper():
+                        problemas.append(f"{mod.__name__}.{nombre}: {prohibido}")
+        self.assertEqual(problemas, [])
+
+    def test_la_regla_de_notas_de_credito_tampoco(self):
+        for prohibido in self.NO_93:
+            self.assertNotIn(prohibido.upper(), ge._PAGOS_CON_NC.upper())
 
 
 class ReferenciasConNotaDeCredito(unittest.TestCase):

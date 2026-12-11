@@ -738,7 +738,7 @@ _PAGOS_CON_NC = f"""
       LEFT JOIN comprobantes_compras AS c ON c.id_comprobante_compra = n.fk_id_comprobante_compra
     ), nc AS (
       SELECT pago, count(*) AS filas, count(cid) AS encontradas,
-             count(*) FILTER (WHERE cid IS NOT NULL AND coalesce(cent, 0) = 0) AS en_cero,
+             sum(CASE WHEN cid IS NOT NULL AND coalesce(cent, 0) = 0 THEN 1 ELSE 0 END) AS en_cero,  -- sin FILTER: Garro es PostgreSQL 9.3
              coalesce(sum(cent), 0) AS cent
       FROM nc_fila GROUP BY 1
     ), medios AS (
