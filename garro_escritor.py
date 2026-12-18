@@ -40,7 +40,7 @@ DIARIO = os.path.join(AQUI, "cargas-diario.jsonl")
 ARCHIVO_LOCK = os.path.join(AQUI, "cargas.lock")
 
 OPERARIO_POR_DEFECTO = "botcompras"
-POR_PASADA_DEFECTO = 1
+POR_PASADA_DEFECTO = 5
 POR_PASADA_MAXIMO = 5
 TOLERANCIA_TOTAL = 0.01
 TOLERANCIA_ASIENTO = 0.005

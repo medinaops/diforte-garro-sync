@@ -105,7 +105,7 @@ class Llaves(Base):
         self.assertTrue(cargar.call_args.kwargs["en_seco"])
 
     def test_por_pasada_default_tope_y_valores_raros(self):
-        for valor, esperado in ((None, 1), ("", 1), ("3", 3), ("99", 5), ("0", 1), ("-2", 1), ("x", 1)):
+        for valor, esperado in ((None, 5), ("", 5), ("3", 3), ("99", 5), ("0", 1), ("-2", 1), ("x", 5)):
             cfg = {"CARGAS": "1"} if valor is None else {"CARGAS": "1", "CARGAS_POR_PASADA": valor}
             self.assertEqual(ge._cargas_por_pasada(cfg), esperado, valor)
         cargas = [{"id": n, "modo": "en_seco"} for n in range(1, 10)]
