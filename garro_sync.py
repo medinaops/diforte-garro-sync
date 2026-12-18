@@ -357,7 +357,7 @@ TABLAS: list[tuple[str, str, list[tuple[str, str]]]] = [
 
 ARCHIVO_CONFIG = ".env.garro-sync"
 # Versión del paquete: debe coincidir con $Version de install.ps1 (lo comprueba un test).
-VERSION = "v1.12.3"
+VERSION = "v1.12.4"
 DIR_PAQUETE = os.path.dirname(os.path.abspath(__file__))
 # Argumentos EXACTOS con que arrancan las dos tareas programadas (copia diaria y pedidos; un test los compara con
 # install.ps1). La actualización remota los usa en su autochequeo con GARRO_SYNC_AUTOCHEQUEO=1.
@@ -1079,19 +1079,63 @@ def correr_pedido(config: str) -> int:
     """
     inicio = time.monotonic()
     codigo = _atender_pedido(config)
-    cargas_auto(config)
+    seguir = cargas_auto(config)
     relevamiento_auto(config)
+    if seguir is True:  # estricto: solo una pasada limpia habilita la espera
+        cargas_espera(config, inicio)
     comandos_auto(config, inicio)
     return codigo
 
 
-def cargas_auto(config: str) -> None:
-    """Mejor esfuerzo: la cola de cargas de compras (apagada salvo CARGAS=1). Cualquier falla queda en el log."""
+def cargas_auto(config: str) -> bool:
+    """Mejor esfuerzo: la cola de cargas de compras (apagada salvo CARGAS=1). Cualquier falla queda en el log.
+    Devuelve True solo si la pasada terminó limpia: entonces la corrida puede seguir mirando la cola (cargas_espera)."""
     try:
         if leer_archivo(config).get("CARGAS", "0").strip() != "1":
-            return
+            return False
         import garro_escritor  # acá y no arriba: garro_escritor importa garro_sync
-        garro_escritor.pasada(leer_archivo(config))
+        return garro_escritor.pasada(leer_archivo(config)) == "seguir"
+    except (Exception, SystemExit) as e:
+        escribir_traza(limitar=True)
+        decir(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (cargas) ERROR: {type(e).__name__}: {e}")
+        return False
+
+
+# La tarea corre cada 5 minutos. Para que un comprobante aprobado no espere hasta la próxima, la corrida vuelve a mirar
+# la cola cada CARGAS_INTERVALO segundos hasta CARGAS_ESPERA_SEGUNDOS desde que arrancó (por defecto 240: termina antes
+# de la corrida siguiente, que Windows saltearía si esta sigue viva). 0 = como antes, una sola pasada por corrida.
+CARGAS_ESPERA_DEFECTO = 240
+CARGAS_ESPERA_MAXIMO = 270
+CARGAS_INTERVALO = 30
+
+
+def _cargas_espera_segundos(cfg: dict[str, str]) -> int:
+    try:
+        n = int(cfg.get("CARGAS_ESPERA_SEGUNDOS", "").strip() or CARGAS_ESPERA_DEFECTO)
+    except ValueError:
+        n = CARGAS_ESPERA_DEFECTO
+    return max(0, min(n, CARGAS_ESPERA_MAXIMO))
+
+
+def cargas_espera(config: str, inicio: float) -> None:
+    """Mejor esfuerzo: vuelve a pasar por la cola cada CARGAS_INTERVALO s mientras quede tiempo de la espera. Corta en
+    cuanto una pasada dice "cortar" o falla, o si hay un pedido remoto pendiente. No escribe en el log si no hay nada que
+    cargar."""
+    try:
+        cfg = leer_archivo(config)
+        if cfg.get("CARGAS", "0").strip() != "1":
+            return
+        limite = inicio + _cargas_espera_segundos(cfg)
+        import garro_escritor  # acá y no arriba: garro_escritor importa garro_sync
+        import garro_comandos
+        mirar_comandos = cfg.get("COMANDOS", "1").strip() != "0"
+        while time.monotonic() + CARGAS_INTERVALO <= limite:
+            # Un pedido remoto pendiente corta la espera: así lo atiende comandos_auto con casi todo el tiempo de la corrida.
+            if mirar_comandos and garro_comandos.hay_pendiente(cfg):
+                return
+            time.sleep(CARGAS_INTERVALO)
+            if garro_escritor.pasada(cfg) != "seguir":
+                return
     except (Exception, SystemExit) as e:
         escribir_traza(limitar=True)
         decir(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (cargas) ERROR: {type(e).__name__}: {e}")

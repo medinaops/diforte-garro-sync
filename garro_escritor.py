@@ -1669,13 +1669,17 @@ def _linea_de_log(carga_id, resultado: dict) -> str:
     return f"{_ahora_txt()} (cargas) carga {carga_id}: {resultado['estado']}{codigo}{extra}"
 
 
-def pasada(cfg: dict[str, str]) -> None:
-    """Procesa hasta CARGAS_POR_PASADA cargas de la cola. Apagada salvo CARGAS=1. Una sola pasada a la vez."""
+def pasada(cfg: dict[str, str]) -> str:
+    """Procesa hasta CARGAS_POR_PASADA cargas de la cola. Apagada salvo CARGAS=1. Una sola pasada a la vez.
+
+    Devuelve "seguir" si terminó limpia (cola vacía o tope de la pasada) y "cortar" si no conviene volver a mirar la cola
+    en esta corrida (apagada, otra pasada en curso, sin funciones en Supabase, una carga indeterminada, devuelta a la
+    cola o sin poder resolverse): garro_sync.cargas_espera solo vuelve a mirar con "seguir"."""
     if cfg.get("CARGAS", "0").strip() != "1":
-        return
+        return "cortar"
     lock = tomar_lock(ARCHIVO_LOCK)
     if lock is None:
-        return
+        return "cortar"
     try:
         real_permitido = cfg.get("CARGAS_REAL", "0").strip() == "1"
         for _ in range(_cargas_por_pasada(cfg)):
@@ -1683,9 +1687,9 @@ def pasada(cfg: dict[str, str]) -> None:
                 carga = cola_tomar(cfg)
             except ColaSinFunciones:
                 g.decir(f"{_ahora_txt()} (cargas) Supabase todavía no tiene la cola de cargas; no se hace nada.")
-                return
+                return "cortar"
             if not carga:
-                return
+                return "seguir"
             es_real = carga.get("modo") == "real"
             en_seco = not (es_real and real_permitido)
             resultado = cargar_una(cfg, carga, en_seco=en_seco)
@@ -1693,16 +1697,17 @@ def pasada(cfg: dict[str, str]) -> None:
                 resultado.setdefault("aviso", "la escritura real está apagada en esta instalación")
             g.decir(_linea_de_log(carga.get("id"), resultado))
             if resultado["estado"] == "indeterminado":
-                return  # sin resolver: la próxima pasada la recibe como retomada y busca si quedó escrita
+                return "cortar"  # sin resolver: la próxima pasada la recibe como retomada y busca si quedó escrita
             try:
                 cola_resolver(cfg, carga["id"], resultado["estado"], resultado)
             except Exception as e:
                 # Si ya se escribió en Garro NO se reintenta escribir: la próxima pasada la recupera como retomada.
                 g.escribir_traza(limitar=True)
                 g.decir(f"{_ahora_txt()} (cargas) ERROR al resolver la carga {carga.get('id')} en Supabase: {_corto(e)}")
-                return
+                return "cortar"
             if resultado["estado"] == "pendiente":
-                return  # volvió a la cola: no se la vuelve a tomar en esta misma pasada
+                return "cortar"  # volvió a la cola: no se la vuelve a tomar en esta misma corrida
+        return "seguir"
     finally:
         soltar_lock(lock)
 

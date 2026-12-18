@@ -167,6 +167,111 @@ class Llaves(Base):
         ge.soltar_lock(f)
 
 
+class PasadaDevuelve(Base):
+    """pasada() dice si la corrida puede volver a mirar la cola (cargas_espera)."""
+    def correr(self, cfg, cargas, resultado=None, resolver=None):
+        cola = list(cargas)
+        cargar = mock.MagicMock(side_effect=resultado or (lambda cfg_, carga, en_seco: {"estado": "simulada", "plan": {}}))
+        with mock.patch.object(ge, "cola_tomar", side_effect=lambda cfg_: cola.pop(0) if cola else None), \
+                mock.patch.object(ge, "cargar_una", cargar), mock.patch.object(ge, "cola_resolver", resolver or mock.MagicMock()):
+            return ge.pasada(cfg)
+
+    def test_cola_vacia_o_tope_seguir(self):
+        self.assertEqual(self.correr({"CARGAS": "1"}, []), "seguir")
+        self.assertEqual(self.correr({"CARGAS": "1"}, [{"id": n, "modo": "en_seco"} for n in range(9)]), "seguir")
+
+    def test_apagada_cortar(self):
+        self.assertEqual(self.correr({}, [{"id": 1, "modo": "en_seco"}]), "cortar")
+
+    def test_indeterminada_pendiente_o_resolver_falla_cortar(self):
+        for estado in ("indeterminado", "pendiente"):
+            self.assertEqual(self.correr({"CARGAS": "1"}, [{"id": 1, "modo": "en_seco"}, {"id": 2, "modo": "en_seco"}],
+                                         resultado=lambda c, k, en_seco, e=estado: {"estado": e}), "cortar", estado)
+        self.assertEqual(self.correr({"CARGAS": "1"}, [{"id": 1, "modo": "en_seco"}],
+                                     resolver=mock.MagicMock(side_effect=RuntimeError("sin red"))), "cortar")
+
+    def test_sin_funciones_cortar(self):
+        with mock.patch.object(ge, "cola_tomar", side_effect=ge.ColaSinFunciones("x")):
+            self.assertEqual(ge.pasada({"CARGAS": "1"}), "cortar")
+
+
+class CargasEspera(Base):
+    """Dentro de la corrida de 5 minutos, la cola se vuelve a mirar cada 30 s hasta los 240 s desde el arranque."""
+    def correr(self, cfg, respuestas, inicio=0.0, pendientes=None):
+        reloj = [inicio]
+        fake = types.ModuleType("garro_escritor")
+        fake.pasada = mock.MagicMock(side_effect=list(respuestas))
+        cmds = types.ModuleType("garro_comandos")
+        cmds.hay_pendiente = mock.MagicMock(side_effect=list(pendientes) if pendientes is not None else (lambda c: False))
+        self.cmds = cmds
+        dormir = mock.MagicMock(side_effect=lambda s: reloj.__setitem__(0, reloj[0] + s))
+        with mock.patch.object(g, "leer_archivo", return_value=cfg), mock.patch.dict(sys.modules, {"garro_escritor": fake, "garro_comandos": cmds}), \
+                mock.patch.object(g.time, "monotonic", side_effect=lambda: reloj[0]), mock.patch.object(g.time, "sleep", dormir):
+            g.cargas_espera("x", inicio)
+        return fake.pasada, dormir, reloj[0]
+
+    def test_mira_cada_30_s_hasta_los_240(self):
+        pasada, dormir, fin = self.correr({"CARGAS": "1"}, ["seguir"] * 20)
+        self.assertEqual(pasada.call_count, 8)
+        self.assertTrue(all(c.args == (30,) for c in dormir.call_args_list))
+        self.assertEqual(fin, 240)
+
+    def test_corta_con_cortar_o_con_error(self):
+        pasada, _, _ = self.correr({"CARGAS": "1"}, ["seguir", "cortar", "seguir"])
+        self.assertEqual(pasada.call_count, 2)
+        pasada, _, _ = self.correr({"CARGAS": "1"}, [RuntimeError("boom"), "seguir"])
+        self.assertEqual(pasada.call_count, 1)
+
+    def test_apagada_o_espera_0_no_mira(self):
+        for cfg in ({"CARGAS": "0"}, {"CARGAS": "1", "CARGAS_ESPERA_SEGUNDOS": "0"}):
+            pasada, dormir, _ = self.correr(cfg, ["seguir"] * 5)
+            pasada.assert_not_called()
+            dormir.assert_not_called()
+
+    def test_un_pedido_remoto_pendiente_corta_la_espera(self):
+        pasada, dormir, _ = self.correr({"CARGAS": "1"}, ["seguir"] * 20, pendientes=[False, False, True])
+        self.assertEqual(pasada.call_count, 2)
+        self.assertEqual(dormir.call_count, 2)
+
+    def test_con_COMANDOS_0_no_pregunta_por_pedidos(self):
+        pasada, _, _ = self.correr({"CARGAS": "1", "COMANDOS": "0"}, ["seguir"] * 20)
+        self.cmds.hay_pendiente.assert_not_called()
+        self.assertEqual(pasada.call_count, 8)
+
+    def test_si_falla_la_consulta_de_pedidos_corta_sin_romper(self):
+        pasada, _, _ = self.correr({"CARGAS": "1"}, ["seguir"] * 20, pendientes=[RuntimeError("sin red")])
+        pasada.assert_not_called()
+
+    def test_tope_y_valores_raros(self):
+        for valor, esperado in (("", 240), ("x", 240), ("60", 60), ("999", 270), ("-5", 0)):
+            self.assertEqual(g._cargas_espera_segundos({"CARGAS_ESPERA_SEGUNDOS": valor}), esperado, valor)
+
+    def test_cuenta_desde_el_arranque_de_la_corrida(self):
+        # Si el pedido, la pasada y el relevamiento ya tardaron 200 s, solo queda lugar para una vuelta.
+        reloj = [200.0]
+        fake = types.ModuleType("garro_escritor")
+        fake.pasada = mock.MagicMock(return_value="seguir")
+        cmds = types.ModuleType("garro_comandos")
+        cmds.hay_pendiente = mock.MagicMock(return_value=False)
+        with mock.patch.object(g, "leer_archivo", return_value={"CARGAS": "1"}), mock.patch.dict(sys.modules, {"garro_escritor": fake, "garro_comandos": cmds}), \
+                mock.patch.object(g.time, "monotonic", side_effect=lambda: reloj[0]), \
+                mock.patch.object(g.time, "sleep", side_effect=lambda s: reloj.__setitem__(0, reloj[0] + s)):
+            g.cargas_espera("x", 0.0)
+        self.assertEqual(fake.pasada.call_count, 1)
+
+    def test_correr_pedido_espera_solo_si_la_primera_pasada_termino_limpia(self):
+        for seguir, espera in ((True, 1), (False, 0)):
+            orden = []
+            with mock.patch.object(g, "_atender_pedido", return_value=0), \
+                    mock.patch.object(g, "cargas_auto", side_effect=lambda c, s=seguir: orden.append("cargas") or s), \
+                    mock.patch.object(g, "relevamiento_auto", side_effect=lambda c: orden.append("relevamiento")), \
+                    mock.patch.object(g, "cargas_espera", side_effect=lambda c, i: orden.append("espera")) as esp, \
+                    mock.patch.object(g, "comandos_auto", side_effect=lambda c, inicio=None: orden.append("comandos")):
+                g.correr_pedido("x")
+            self.assertEqual(esp.call_count, espera)
+            self.assertEqual(orden, ["cargas", "relevamiento"] + (["espera"] if seguir else []) + ["comandos"])
+
+
 class CargasAuto(Base):
     def test_apagada_ni_importa_el_modulo(self):
         fake = types.ModuleType("garro_escritor")

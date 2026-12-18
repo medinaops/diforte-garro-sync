@@ -517,6 +517,15 @@ def tomar(cfg: dict[str, str]) -> dict | None:
     return cmd
 
 
+def hay_pendiente(cfg: dict[str, str]) -> bool:
+    """Solo lectura (mig 787): si hay un pedido remoto pendiente para este equipo. Sin la función, False (la espera de
+    cargas sigue como si no hubiera)."""
+    try:
+        return _destino(cfg, "SELECT garro.comandos_hay_pendiente(%s)", (socket.gethostname(),)) is True
+    except ComandosSinFunciones:
+        return False
+
+
 def resolver(cfg: dict[str, str], comando_id: int, estado: str, resultado: dict) -> bool:
     return _destino(cfg, "SELECT garro.comandos_resolver(%s, %s, %s::jsonb)",
                     (comando_id, estado, json.dumps(resultado, ensure_ascii=False))) is True

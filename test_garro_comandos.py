@@ -879,6 +879,15 @@ class IntegracionConLaTarea(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_hay_pendiente_lee_la_funcion_y_sin_ella_dice_que_no(self):
+        with mock.patch.object(gc, "_destino", return_value=True) as d:
+            self.assertTrue(gc.hay_pendiente(dict(CFG)))
+        self.assertIn("garro.comandos_hay_pendiente", d.call_args.args[1])
+        with mock.patch.object(gc, "_destino", return_value=None):
+            self.assertFalse(gc.hay_pendiente(dict(CFG)))
+        with mock.patch.object(gc, "_destino", side_effect=gc.ComandosSinFunciones()):
+            self.assertFalse(gc.hay_pendiente(dict(CFG)))
+
     def test_va_al_final_despues_de_pedido_cargas_y_relevamiento(self):
         orden = []
         with mock.patch.object(g, "_atender_pedido", side_effect=lambda c: orden.append("pedido") or 1), \
