@@ -92,6 +92,9 @@ def perfil(cur) -> None:
                CASE WHEN obs_presupuesto IS NULL THEN 'obs NULL' WHEN obs_presupuesto = '' THEN 'obs vacia' ELSE 'obs con texto' END,
                CASE WHEN nota_presupuesto IS NULL THEN 'nota NULL' WHEN nota_presupuesto = '' THEN 'nota vacia' ELSE 'nota con texto' END,
                count(*), max(id_presupuesto) FROM presupuestos GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC""")
+    contar("dias_entrega en las últimas 100 cotizaciones (valor, cantidad)", """
+        SELECT dias_entrega, count(*) FROM (SELECT dias_entrega FROM presupuestos ORDER BY id_presupuesto DESC LIMIT 100) u
+        GROUP BY 1 ORDER BY 2 DESC LIMIT 10""")
     contar("Columnas: tipo, largo máximo, admite NULL y si tiene valor por defecto", """
         SELECT table_name, column_name, data_type, character_maximum_length, is_nullable, column_default IS NOT NULL
         FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY(%s)

@@ -49,6 +49,11 @@ class Planificador(unittest.TestCase):
         self.assertEqual(set(plan.cotizacion), set(gct.COLUMNAS["presupuestos"][1:]))
         self.assertEqual({t: set(c) for t, c in gct.COLUMNAS.items()}, {t: set(c) for t, c in gct.TIPOS.items()})
 
+    def test_dias_entrega_sale_de_las_existentes(self):
+        plan = gct.planificar(propuesta(), ref(dias_entrega=15), AHORA)
+        self.assertEqual(plan.cotizacion["dias_entrega"], 15)
+        self.assertIn("15", plan.avisos[0])
+
     def test_rechazos(self):
         r = propuesta()["renglones"][0]
         for codigo, cambio in [("total", {"total": 225.2}), ("total", {"total": None}), ("precio", {"renglones": [{**r, "precio_final": None}]}),

@@ -733,8 +733,13 @@ def leer_referencias_cotizacion(cur, propuesta, cfg: dict[str, str], largos: dic
     cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
                 (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
     filas = cur.fetchall()
-    return gct.Referencias(cliente=cliente, operario_id=filas[0][0] if len(filas) == 1 else None, existentes=existentes,
-                           largos=dict(largos))
+    operario_id = filas[0][0] if len(filas) == 1 else None
+    cur.execute("""SELECT u.dias_entrega FROM (SELECT dias_entrega FROM presupuestos WHERE fk_id_operario IS DISTINCT FROM %s
+                                               ORDER BY id_presupuesto DESC LIMIT 50) AS u
+                   GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1""", (operario_id,))
+    comun = cur.fetchone()
+    return gct.Referencias(cliente=cliente, operario_id=operario_id, existentes=existentes, largos=dict(largos),
+                           dias_entrega=comun[0] if comun else None)
 
 
 def escribir_cotizacion(cur, plan: gct.Plan) -> dict:

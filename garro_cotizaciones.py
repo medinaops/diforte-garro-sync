@@ -34,7 +34,7 @@ COLUMNAS = {
         "id_presupuesto", "fec_presupuesto", "obs_presupuesto", "fec_vig_presupuesto", "fk_id_operario",
         "porc_desc_presupuesto", "cliente_presupuesto", "sumarizar_presupuesto", "fk_id_moneda", "stock",
         "estado_presupuesto", "fec_cambio_estado_presupuesto", "fec_recordatorio_presupuesto",
-        "des_recordatorio_presupuesto", "nota_presupuesto",
+        "des_recordatorio_presupuesto", "nota_presupuesto", "dias_entrega",
     ),
     "presupuestos_x_clientes": ("id_presupuesto_x_cliente", "fk_id_cliente", "fk_id_presupuesto"),
     "items_presupuesto": (
@@ -54,6 +54,8 @@ TIPOS = {
         "fk_id_operario": _I, "porc_desc_presupuesto": _D, "cliente_presupuesto": _V, "sumarizar_presupuesto": _B,
         "fk_id_moneda": _I, "stock": _B, "estado_presupuesto": _V, "fec_cambio_estado_presupuesto": _T,
         "fec_recordatorio_presupuesto": _T, "des_recordatorio_presupuesto": _V, "nota_presupuesto": _V,
+        # Columna que el programa agregó después del relevamiento de octubre de 2026; su valor se copia de las existentes.
+        "dias_entrega": (_I, "smallint", _D, _V),
     },
     "presupuestos_x_clientes": {"id_presupuesto_x_cliente": _I, "fk_id_cliente": _I, "fk_id_presupuesto": _I},
     "items_presupuesto": {
@@ -80,6 +82,7 @@ class Referencias:
     operario_id: int | None           # el usuario propio del bot en el programa
     existentes: list[dict] = field(default_factory=list)  # {id, obs, fecha, estado, del_cliente}
     largos: dict[str, int | None] = field(default_factory=dict)  # «tabla.columna» -> largo máximo
+    dias_entrega: object = None       # el valor más común en las últimas cotizaciones cargadas por personas
 
 
 @dataclass
@@ -211,5 +214,7 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
         "fec_recordatorio_presupuesto": None,
         "des_recordatorio_presupuesto": None,
         "nota_presupuesto": "",
+        "dias_entrega": ref.dias_entrega,
     }
-    return Plan(cotizacion=cotizacion, cliente_id=cliente_id, items=items, total=total, pedido=pedido, avisos=[])
+    return Plan(cotizacion=cotizacion, cliente_id=cliente_id, items=items, total=total, pedido=pedido,
+                avisos=[f"dias_entrega = {ref.dias_entrega!r}: el valor más común en las últimas cotizaciones del programa"])

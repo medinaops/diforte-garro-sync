@@ -245,6 +245,7 @@ Una propuesta con `imputacion.origen_compra` y `dependencia` nula (la compra nun
 
 - Escribe `presupuestos`, `presupuestos_x_clientes`, `items_presupuesto`, `conceptos_presupuestos` y `conceptos_x_items_presupuesto`. Sin asiento. Neto = precio final / (1 + IVA) con todos los decimales; el descuento de cabecera va en negativo; el número de pedido, en la observación.
 - Rechaza: un renglón sin precio, un total que no cierra, un texto más largo que la columna (no recorta), el mismo pedido ya cargado y otra cotización del cliente con la misma fecha (salvo que su número venga en `parecidas_aceptadas`).
+- `dias_entrega` (columna que el programa agregó a fines de 2026; desde la v1.13.1): se escribe el valor más común de las últimas 50 cotizaciones cargadas por personas, y el plan lo avisa.
 - Sin confirmar: cómo guarda el programa las dos columnas del recordatorio y si junta renglones de concepto iguales al reabrirla. `comparar_cotizaciones.py --perfil` cuenta lo primero; `--base COPIA --humano ID --bot ID` compara campo por campo.
 
 ### Copia de prueba de la base
