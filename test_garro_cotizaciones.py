@@ -109,7 +109,7 @@ class Comparador(unittest.TestCase):
 
     def test_iguales_y_distintas(self):
         self.assertEqual(cc.comparar(self.cotizacion(), self.cotizacion())["inesperadas"], 0)
-        r = cc.comparar(self.cotizacion(des_recordatorio_presupuesto=""), self.cotizacion())
+        r = cc.comparar(self.cotizacion(des_recordatorio_presupuesto=None), self.cotizacion())
         self.assertEqual([x[1] for x in r["lineas"] if x[4] == "DISTINTA"], ["des_recordatorio_presupuesto"])
         sin = copy.deepcopy(self.cotizacion()); sin["conceptos_x_items_presupuesto"] = []
         self.assertTrue(cc.comparar(sin, self.cotizacion())["problemas"])

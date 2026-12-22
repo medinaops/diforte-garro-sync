@@ -210,9 +210,9 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
         "stock": False,
         "estado_presupuesto": ESTADO,
         "fec_cambio_estado_presupuesto": ahora.replace(microsecond=0),
-        # Sin confirmar: el espejo no trae estas dos columnas. `comparar_cotizaciones.py --perfil` dice cómo las guarda.
+        # Así están en las 1503 cotizaciones del programa (perfil del 22/12/2026).
         "fec_recordatorio_presupuesto": None,
-        "des_recordatorio_presupuesto": None,
+        "des_recordatorio_presupuesto": "",
         "nota_presupuesto": "",
         "dias_entrega": ref.dias_entrega,
     }
