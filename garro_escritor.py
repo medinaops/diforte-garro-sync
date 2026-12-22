@@ -31,6 +31,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import garro_cargas as gc
+import garro_cotizaciones as gct
 import garro_movimientos as gm
 import garro_pagos as gp
 import garro_sync as g
@@ -58,7 +59,10 @@ CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO = "compra", gm.CLASE, gp.CLASE
 CLASES_DE_LA_COLA = (CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO)
 # Las clases que se piden a la cola, en el orden de la función; si el servidor no conoce alguna, se pide con menos.
 CLASES_SIN_PAGO = (CLASE_COMPRA, CLASE_MOVIMIENTO)
-COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS, **gp.COLUMNAS}
+COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS, **gp.COLUMNAS, **gct.COLUMNAS}
+# Las cotizaciones NO son una clase de la cola: solo se simulan, o se escriben en una copia de prueba (--archivo --base).
+CLASE_COTIZACION = gct.CLASE
+LOCK_TABLAS_COTIZACION = "LOCK TABLE presupuestos IN SHARE ROW EXCLUSIVE MODE"
 
 # Orden de las tablas hijas en `escrito` (y, al revés, el de borrado).
 TABLAS_ESCRITO = (
@@ -701,6 +705,156 @@ def verificar_movimiento(cur, plan: gm.Plan, escrito: dict) -> None:
                 (mid, hijos["movimientos_cuentas_bancarias"] or [0]))
     if cur.fetchone()[0]:
         raise AssertionError("Hay un asiento colgado del movimiento: el plan no tenía ninguno.")
+
+
+# ------------------------------------------------------------------ cotizaciones (solo en una copia)
+
+def _es_base_real(cfg: dict[str, str], base: str | None) -> bool:
+    return base is None or str(base).strip().lower() == str(cfg.get("GARRO_BASE", "")).strip().lower()
+
+
+def leer_referencias_cotizacion(cur, propuesta, cfg: dict[str, str], largos: dict[str, int | None]) -> gct.Referencias:
+    p = propuesta if isinstance(propuesta, dict) else {}
+    cliente_id, cliente, existentes = gc._entero(p.get("cliente_id")), None, []
+    if cliente_id is not None:
+        cur.execute("SELECT id_cliente, raz_soc_cliente, es_activo FROM clientes WHERE id_cliente = %s", (cliente_id,))
+        fila = cur.fetchone()
+        cliente = {"id": fila[0], "razon_social": fila[1], "activo": fila[2]} if fila else None
+        # Las del cliente y las que nombran al pedido en la observación, sean de quien sean.
+        cur.execute("""SELECT p.id_presupuesto, p.obs_presupuesto, p.fec_presupuesto, p.estado_presupuesto,
+                              EXISTS (SELECT 1 FROM presupuestos_x_clientes x
+                                      WHERE x.fk_id_presupuesto = p.id_presupuesto AND x.fk_id_cliente = %s)
+                       FROM presupuestos p
+                       WHERE strpos(coalesce(p.obs_presupuesto, ''), %s) > 0
+                          OR EXISTS (SELECT 1 FROM presupuestos_x_clientes x
+                                     WHERE x.fk_id_presupuesto = p.id_presupuesto AND x.fk_id_cliente = %s)
+                       ORDER BY p.id_presupuesto""", (cliente_id, str(p.get("pedido") or "PED-"), cliente_id))
+        existentes = [{"id": r[0], "obs": r[1], "fecha": r[2], "estado": r[3], "del_cliente": r[4]} for r in cur.fetchall()]
+    cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
+                (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
+    filas = cur.fetchall()
+    return gct.Referencias(cliente=cliente, operario_id=filas[0][0] if len(filas) == 1 else None, existentes=existentes,
+                           largos=dict(largos))
+
+
+def escribir_cotizacion(cur, plan: gct.Plan) -> dict:
+    """Escribe el plan de una cotización (sin commit) y devuelve los ids creados por tabla."""
+    escrito: dict = {t: [] for t in gct.TABLAS_ESCRITO}
+    cid = _insertar(cur, "presupuestos", plan.cotizacion)
+    escrito["presupuestos"].append(cid)
+    escrito["presupuestos_x_clientes"].append(
+        _insertar(cur, "presupuestos_x_clientes", {"fk_id_cliente": plan.cliente_id}, fk_id_presupuesto=cid))
+    for item in plan.items:
+        id_item = _insertar(cur, "items_presupuesto", item["fila"], fk_id_presupuesto=cid)
+        id_concepto = _insertar(cur, "conceptos_presupuestos", {"des_concepto_presupuesto": item["concepto"]})
+        escrito["items_presupuesto"].append(id_item)
+        escrito["conceptos_presupuestos"].append(id_concepto)
+        escrito["conceptos_x_items_presupuesto"].append(
+            _insertar(cur, "conceptos_x_items_presupuesto", {}, fk_id_concepto_presupuesto=id_concepto,
+                      fk_id_item_presupuesto=id_item))
+    escrito["clase"] = CLASE_COTIZACION
+    return escrito
+
+
+def _ids_hijos_cotizacion(cur, cotizacion_id: int) -> dict[str, list[int]]:
+    """Lo que HOY cuelga de la cotización, con las mismas claves que `escrito` (listas ordenadas)."""
+    def filas(sql: str, param) -> list[tuple]:
+        cur.execute(sql, (param,))
+        return cur.fetchall()
+
+    items = sorted(r[0] for r in filas("SELECT id_item_presupuesto FROM items_presupuesto WHERE fk_id_presupuesto = %s", cotizacion_id))
+    vinculos = filas("""SELECT id_concepto_x_item_presupuesto, fk_id_concepto_presupuesto FROM conceptos_x_items_presupuesto
+                        WHERE fk_id_item_presupuesto = ANY(%s)""", items)
+    return {
+        "presupuestos": [r[0] for r in filas("SELECT id_presupuesto FROM presupuestos WHERE id_presupuesto = %s", cotizacion_id)],
+        "presupuestos_x_clientes": sorted(r[0] for r in filas(
+            "SELECT id_presupuesto_x_cliente FROM presupuestos_x_clientes WHERE fk_id_presupuesto = %s", cotizacion_id)),
+        "items_presupuesto": items,
+        "conceptos_presupuestos": sorted(r[1] for r in vinculos),
+        "conceptos_x_items_presupuesto": sorted(r[0] for r in vinculos),
+    }
+
+
+def verificar_cotizacion(cur, plan: gct.Plan, escrito: dict) -> None:
+    """Relee TODO lo escrito (misma transacción, antes del COMMIT) contra el plan. Si algo no cierra: excepción → ROLLBACK."""
+    cid = escrito["presupuestos"][0]
+    hijos = _ids_hijos_cotizacion(cur, cid)
+    for tabla in gct.TABLAS_ESCRITO:
+        if hijos[tabla] != sorted(escrito[tabla]):
+            raise AssertionError(f"Lo escrito en {tabla} no coincide con lo que quedó en la base.")
+    esperadas: dict[str, list[dict]] = {
+        "presupuestos": [plan.cotizacion],
+        "presupuestos_x_clientes": [{"fk_id_cliente": plan.cliente_id, "fk_id_presupuesto": cid}],
+        "items_presupuesto": [{**i["fila"], "fk_id_presupuesto": cid} for i in plan.items],
+        "conceptos_presupuestos": [{"des_concepto_presupuesto": i["concepto"]} for i in plan.items],
+        "conceptos_x_items_presupuesto": [
+            {"fk_id_concepto_presupuesto": c, "fk_id_item_presupuesto": i}
+            for c, i in zip(escrito["conceptos_presupuestos"], escrito["items_presupuesto"])],
+    }
+    items_leidos = []
+    for tabla, filas in esperadas.items():
+        pk, *columnas = gct.COLUMNAS[tabla]
+        if len(filas) != len(escrito[tabla]):
+            raise AssertionError(f"La cantidad de filas de {tabla} no coincide con el plan.")
+        for id_fila, esperada in zip(escrito[tabla], filas):
+            cur.execute(f'SELECT {", ".join(columnas)} FROM public."{tabla}" WHERE {pk} = %s', (id_fila,))
+            leida = cur.fetchone()
+            distintas = [c for c, v in zip(columnas, leida or ()) if not _igual(esperada[c], v)]
+            if leida is None or distintas:
+                raise AssertionError(f"La fila releída de {tabla} no coincide con el plan ({', '.join(distintas)}).")
+            if tabla == "items_presupuesto":
+                items_leidos.append({"fila": dict(zip(columnas, leida))})
+    if _centavos(gct.total_de(items_leidos, plan.cotizacion["porc_desc_presupuesto"])) != _centavos(plan.total):
+        raise AssertionError("El total releído no coincide con el plan.")
+
+
+def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco: bool, ahora: datetime, base: str | None) -> dict:
+    """Simula una cotización (en cualquier base, solo lectura) o la escribe, SOLO en una copia de prueba."""
+    if not en_seco and _es_base_real(cfg, base):
+        return {"estado": "rechazada", "codigo": "solo_copia",
+                "motivo": "Las cotizaciones solo se escriben en una copia de prueba: en la base real se cargan a mano."}
+    con, en_commit = None, False
+    try:
+        con = conectar_garro(cfg, solo_lectura=en_seco, base=base)
+        cur = con.cursor()
+        largos = verificar_estructura(cur, gct.COLUMNAS, gct.TIPOS)
+        if not en_seco:
+            cur.execute(LOCK_TABLAS_COTIZACION)
+        plan = gct.planificar(propuesta, leer_referencias_cotizacion(cur, propuesta, cfg, largos), ahora)
+        if en_seco:
+            con.rollback()
+            return {"estado": "simulada", "plan": plan.resumen()}
+        diario_escribir("intento", carga, base, total=plan.total)
+        escrito = escribir_cotizacion(cur, plan)
+        verificar_cotizacion(cur, plan, escrito)
+        escrito["huella"] = huella(cur, escrito, gct.TABLAS_ESCRITO)
+        en_commit = True
+        con.commit()
+        en_commit = False
+        try:
+            diario_escribir("cargada", carga, base, escrito=escrito)
+        except OSError:
+            g.escribir_traza()
+        return {"estado": "cargada", "clase": CLASE_COTIZACION, "cotizacion_id": escrito["presupuestos"][0], "escrito": escrito,
+                "plan": plan.resumen()}
+    except gc.NoCargable as e:
+        _rollback(con)
+        return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje}
+    except ErrorEstructura as e:
+        _rollback(con)
+        return {"estado": "error", "codigo": "estructura", "motivo": str(e)[:500]}
+    except Exception as e:
+        g.escribir_traza()
+        _rollback(con)
+        if en_commit:
+            return {"estado": "indeterminado", "codigo": "commit_incierto", "motivo": "No se pudo confirmar si el COMMIT se hizo."}
+        return {"estado": "error", "codigo": "excepcion", "motivo": _corto(e)}
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
 
 
 # ------------------------------------------------------------------ órdenes de pago
@@ -1390,6 +1544,8 @@ def cargar_una(cfg: dict[str, str], carga: dict, en_seco: bool, ahora: datetime 
     nombre_base = _base_de(cfg, base)
     clase_propuesta, clase_cola = propuesta.get("clase"), carga.get("clase")
     clase = clase_propuesta or clase_cola or CLASE_COMPRA
+    if clase == CLASE_COTIZACION and clase_cola in (None, CLASE_COTIZACION):
+        return cargar_cotizacion(cfg, carga, propuesta, en_seco, ahora, base)
     if clase not in CLASES_DE_LA_COLA or (clase_propuesta and clase_cola and clase_propuesta != clase_cola):
         return {"estado": "rechazada", "codigo": "clase",
                 "motivo": "La clase de la carga no es una de las que se cargan, o no coincide entre la cola y la propuesta."}
@@ -1721,6 +1877,11 @@ COLUMNAS_QUE_APUNTAN = {
     "fk_id_asiento_contable": "asientos_contables",
     "fk_id_concepto_compra": "conceptos_compras",
 }
+COLUMNAS_QUE_APUNTAN_COTIZACION = {
+    "fk_id_presupuesto": "presupuestos",
+    "fk_id_item_presupuesto": "items_presupuesto",
+    "fk_id_concepto_presupuesto": "conceptos_presupuestos",
+}
 
 
 def _escrito_de_la_carga(cfg: dict[str, str], carga_id, copia: str | None) -> dict:
@@ -1759,9 +1920,9 @@ def _escrito_de_la_carga(cfg: dict[str, str], carga_id, copia: str | None) -> di
 
 def _normalizar_escrito(escrito: dict) -> dict:
     clase = escrito.get("clase", CLASE_COMPRA)
-    if clase not in CLASES_DE_LA_COLA:
+    if clase not in CLASES_DE_LA_COLA + (CLASE_COTIZACION,):
         raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito es de una clase desconocida.")
-    tablas = {CLASE_MOVIMIENTO: gm.TABLAS_ESCRITO, CLASE_PAGO: gp.TABLAS_ESCRITO}.get(clase, TABLAS_ESCRITO)
+    tablas = {CLASE_MOVIMIENTO: gm.TABLAS_ESCRITO, CLASE_PAGO: gp.TABLAS_ESCRITO, CLASE_COTIZACION: gct.TABLAS_ESCRITO}.get(clase, TABLAS_ESCRITO)
     salida: dict = {"clase": clase}
     for tabla in tablas:
         lista = escrito.get(tabla, [])
@@ -1782,6 +1943,10 @@ def _normalizar_escrito(escrito: dict) -> dict:
                 or len(salida["otro_medio_de_pago_en_pagos"]) != otro \
                 or len(salida["asientos_contables_movimientos"]) != 1 + efectivo + banco + otro:
             raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene una única orden de pago con su asiento y sus medios.")
+    elif clase == CLASE_COTIZACION:
+        if len(salida["presupuestos"]) != 1 or len(salida["presupuestos_x_clientes"]) != 1 or not salida["items_presupuesto"] \
+                or len({len(salida[t]) for t in gct.TABLAS_ESCRITO[2:]}) != 1:
+            raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene una única cotización con sus renglones.")
     elif len(salida["comprobantes_compras"]) != 1:
         raise ErrorDeshacer("escrito_invalido", "El registro de lo escrito no tiene un único comprobante.")
     if not isinstance(escrito.get("huella"), str) or not escrito["huella"]:
@@ -1916,7 +2081,10 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
     try:
         escrito = _normalizar_escrito(_escrito_de_la_carga(cfg, carga_id, copia))
         movimiento, pago = escrito["clase"] == CLASE_MOVIMIENTO, escrito["clase"] == CLASE_PAGO
-        tablas = gm.TABLAS_ESCRITO if movimiento else gp.TABLAS_ESCRITO if pago else TABLAS_ESCRITO
+        cotizacion = escrito["clase"] == CLASE_COTIZACION
+        if cotizacion and copia is None:
+            raise ErrorDeshacer("solo_copia", "Una cotización solo se deshace en una copia de prueba.")
+        tablas = gct.TABLAS_ESCRITO if cotizacion else gm.TABLAS_ESCRITO if movimiento else gp.TABLAS_ESCRITO if pago else TABLAS_ESCRITO
         con = conectar_garro(cfg, solo_lectura=not confirmar, base=copia)
         cur = con.cursor()
         if pago:
@@ -1945,6 +2113,14 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
             cur.execute("SELECT fk_id_operario FROM movimientos_fondos WHERE id_movimiento_fondo = %s", (cid,))
             fila = cur.fetchone()
             etiqueta, clave_id = f"El movimiento {cid}", "movimiento_id"
+        elif cotizacion:
+            verificar_estructura(cur, gct.COLUMNAS, gct.TIPOS)
+            if confirmar:
+                cur.execute(LOCK_TABLAS_COTIZACION)
+            cid = escrito["presupuestos"][0]
+            cur.execute("SELECT fk_id_operario FROM presupuestos WHERE id_presupuesto = %s", (cid,))
+            fila = cur.fetchone()
+            etiqueta, clave_id = f"La cotización {cid}", "cotizacion_id"
         else:
             verificar_estructura(cur)
             if confirmar:
@@ -1959,11 +2135,11 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
                     (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
         operarios = cur.fetchall()
-        if not (movimiento or pago) and fila[0] != "activo":
+        if not (movimiento or pago or cotizacion) and fila[0] != "activo":
             raise ErrorDeshacer("no_activo", f"{etiqueta} no está activo.")
         if len(operarios) != 1 or fila[-1] != operarios[0][0]:
             raise ErrorDeshacer("no_es_del_bot", f"{etiqueta} no lo cargó el usuario del bot.")
-        hijos = _ids_hijos_pago(cur, cid, bool(escrito["otro_medio_de_pago"] or escrito["otro_medio_de_pago_en_pagos"])) if pago else _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos(cur, cid)
+        hijos = _ids_hijos_pago(cur, cid, bool(escrito["otro_medio_de_pago"] or escrito["otro_medio_de_pago_en_pagos"])) if pago else _ids_hijos_movimiento(cur, cid) if movimiento else _ids_hijos_cotizacion(cur, cid) if cotizacion else _ids_hijos(cur, cid)
         for tabla in tablas:
             if hijos[tabla] != escrito[tabla]:
                 raise ErrorDeshacer("modificado", f"{etiqueta} fue modificado en el programa "
@@ -1972,9 +2148,9 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
             raise ErrorDeshacer("modificado", f"{etiqueta} fue modificado en el programa "
                                               "(cambió el contenido de alguna fila): anularlo desde el programa.")
         colgadas = (_filas_colgadas_pago(cur, escrito) if pago else _filas_colgadas_movimiento(cur, escrito) if movimiento
-                    else _filas_colgadas(cur, escrito))
+                    else _filas_colgadas(cur, escrito, COLUMNAS_QUE_APUNTAN_COTIZACION) if cotizacion else _filas_colgadas(cur, escrito))
         if colgadas:
-            raise ErrorDeshacer("dependencias", f"Hay filas de otras tablas colgadas {'del pago' if pago else 'del movimiento' if movimiento else 'del comprobante'} "
+            raise ErrorDeshacer("dependencias", f"Hay filas de otras tablas colgadas {'del pago' if pago else 'del movimiento' if movimiento else 'de la cotización' if cotizacion else 'del comprobante'} "
                                                 f"{cid} ({', '.join(colgadas)}): anularlo desde el programa.")
         borraria = {t: len(escrito[t]) for t in tablas}
         if not confirmar:

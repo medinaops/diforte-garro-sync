@@ -239,6 +239,14 @@ Una propuesta con `imputacion.origen_compra` y `dependencia` nula (la compra nun
 
 **Permisos del usuario de la conexión** (`GARRO_USUARIO`): además de lo de compras y movimientos, INSERT, UPDATE y DELETE sobre `pagos`, `efectivo_medio_de_pago_en_pagos` y `movimientos_cuenta_bancaria_en_pagos` (las demás tablas que escribe ya las tiene); desde la v1.12.0 (pagos con «otro medio», notas de crédito), INSERT, SELECT, UPDATE y DELETE sobre `otro_medio_de_pago` y `otro_medio_de_pago_en_pagos` y USAGE sobre sus secuencias; LOCK TABLE sobre `pagos` (en PostgreSQL requiere UPDATE, DELETE o TRUNCATE sobre la tabla); y SELECT sobre `cajas`, `cuentas_bancarias`, `planes_de_cuentas_config`, `cheques_en_pagos`, `otro_medio_de_pago_en_pagos`, `cheques_propios_en_pagos` y `notas_creditos_compras_en_pagos`. `--deshacer` toma las filas con `SELECT … FOR UPDATE`, que requiere UPDATE sobre esas tablas.
 
+### Cotizaciones (desde la v1.13.0, solo en una copia de prueba)
+
+`garro_cotizaciones.py` (puro) arma una cotización a un cliente con **un renglón de concepto por unidad pedida**; el contrato de la propuesta está al principio de ese archivo. La clase `cotizacion` **no está en la cola** y el escritor se niega a escribirla en la base real (`solo_copia`): se simula con `--archivo`, se escribe con `--archivo --escribir --base COPIA` y se borra con `--deshacer ID --base COPIA --confirmar`.
+
+- Escribe `presupuestos`, `presupuestos_x_clientes`, `items_presupuesto`, `conceptos_presupuestos` y `conceptos_x_items_presupuesto`. Sin asiento. Neto = precio final / (1 + IVA) con todos los decimales; el descuento de cabecera va en negativo; el número de pedido, en la observación.
+- Rechaza: un renglón sin precio, un total que no cierra, un texto más largo que la columna (no recorta), el mismo pedido ya cargado y otra cotización del cliente con la misma fecha (salvo que su número venga en `parecidas_aceptadas`).
+- Sin confirmar: cómo guarda el programa las dos columnas del recordatorio y si junta renglones de concepto iguales al reabrirla. `comparar_cotizaciones.py --perfil` cuenta lo primero; `--base COPIA --humano ID --bot ID` compara campo por campo.
+
 ### Copia de prueba de la base
 
 Para probar la carga sin tocar la base real, `garro_copia.py` hace una copia en el mismo servidor. Se corre a mano, en el servidor donde está la base; de la base real solo lee, y el programa se puede seguir usando mientras tanto.

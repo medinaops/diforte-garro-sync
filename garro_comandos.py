@@ -138,12 +138,12 @@ def validar(tipo, args, cfg: dict[str, str]) -> dict:
     return normalizados
 
 
-CLASES_A_COMPARAR = {"movimiento_fondo": "comparar_movimientos.py", "pago": "comparar_pagos.py"}
+CLASES_A_COMPARAR = {"movimiento_fondo": "comparar_movimientos.py", "pago": "comparar_pagos.py", "cotizacion": "comparar_cotizaciones.py"}
 
 
 def _clase_a_comparar(args: dict) -> str:
     if not isinstance(args["clase"], str) or args["clase"] not in CLASES_A_COMPARAR:
-        raise ErrorComando("clase tiene que ser movimiento_fondo o pago")
+        raise ErrorComando("clase tiene que ser movimiento_fondo, pago o cotizacion")
     return args["clase"]
 
 
@@ -174,8 +174,8 @@ def _validar(tipo, args, cfg: dict[str, str]) -> dict:
                   "bot": _entero(a, "bot", 1, 2**31 - 1), "otro_tipo": _booleano(a, "otro_tipo")}
         if "clase" in a:
             salida["clase"] = _clase_a_comparar(a)
-            if salida["clase"] == "pago" and salida["otro_tipo"]:
-                raise ErrorComando("otro_tipo no aplica a las órdenes de pago")
+            if salida["clase"] != "movimiento_fondo" and salida["otro_tipo"]:
+                raise ErrorComando("otro_tipo solo aplica a los movimientos de fondos")
         return salida
     if tipo == "deshacer":
         a = _solo(args, ("carga_id", "base", "confirmar"), ("carga_id", "base"))
@@ -635,7 +635,7 @@ def _cerrar_actualizacion_cortada(cfg: dict[str, str], aqui: str) -> None:
 
 # ---------------------------------------------------------------- autochequeo
 
-MODULOS = ("garro_recuperar", "garro_indices", "garro_sync", "garro_cargas", "garro_movimientos", "garro_pagos", "garro_escritor", "garro_copia", "comparar_movimientos", "comparar_pagos",
+MODULOS = ("garro_recuperar", "garro_indices", "garro_sync", "garro_cargas", "garro_movimientos", "garro_pagos", "garro_cotizaciones", "garro_escritor", "garro_copia", "comparar_movimientos", "comparar_pagos", "comparar_cotizaciones",
            "relevar_compras", "garro_actualizar", "garro_comandos")
 
 

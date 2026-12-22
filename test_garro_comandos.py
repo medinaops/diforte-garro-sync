@@ -1084,7 +1084,7 @@ class ArranqueDeLaTarea(unittest.TestCase):
         import ast
         arbol = ast.parse(open(os.path.join(AQUI, "garro_sync.py"), encoding="utf-8").read())
         paquete = {"garro_cargas", "garro_escritor", "garro_movimientos", "garro_pagos", "garro_comandos", "garro_actualizar", "garro_copia",
-                   "comparar_movimientos", "comparar_pagos", "relevar_compras", "garro_recuperar", "garro_sync"}
+                   "comparar_movimientos", "comparar_pagos", "comparar_cotizaciones", "garro_cotizaciones", "relevar_compras", "garro_recuperar", "garro_sync"}
         for nodo in arbol.body:  # nada del paquete se importa al cargar garro_sync
             if isinstance(nodo, (ast.Import, ast.ImportFrom)):
                 nombres = {a.name.split(".")[0] for a in nodo.names} | ({nodo.module.split(".")[0]} if isinstance(nodo, ast.ImportFrom) and nodo.module else set())
@@ -1156,7 +1156,7 @@ class ArranqueDeLaTarea(unittest.TestCase):
         for m in g.MODULOS_DE_LAS_TAREAS:
             self.assertIn(f"{m}.py", ah.ARCHIVOS)
         for m in ("garro_cargas", "garro_escritor", "garro_movimientos", "garro_pagos", "garro_comandos", "garro_actualizar", "garro_copia",
-                  "comparar_movimientos", "comparar_pagos"):
+                  "comparar_movimientos", "comparar_pagos", "garro_cotizaciones", "comparar_cotizaciones"):
             self.assertIn(m, g.MODULOS_DE_LAS_TAREAS)
 
 
