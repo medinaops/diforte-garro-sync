@@ -45,7 +45,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ---------------------------------------------------------------- constantes
-$Version         = "v1.14.1"
+$Version         = "v1.14.2"
 $Repo            = "medinaops/diforte-garro-sync"
 # Version de lo que define las tareas programadas (seccion "Tareas programadas" de este script: nombres, horarios, repeticion,
 # limite de tiempo, MultipleInstances, tipo de sesion). SUBIRLA cada vez que esa seccion cambie: una actualizacion remota
@@ -70,13 +70,13 @@ $HashesPaquete = @{
     "garro_cargas.py" = "ad4789d5285eaf7590c14ae2361f795a062e18902f9c930e3b7948a8a05d48cf"
     "garro_comandos.py" = "652c9fe9566c79585430cb27f63c1c4651dc2c59e772d700ba6a391edd2cd0ba"
     "garro_copia.py" = "af865884867187d7a997fdb618336b9bf9b0f83f83a2079fe5bf6da9920b991c"
-    "garro_cotizaciones.py" = "6b26da44e94e63e223a111bf5ce7dce12fb7a543f37e4b10c25db97456d342ef"
+    "garro_cotizaciones.py" = "741cff627f1aa6f32fb728d5ff146356d18095c72499d330f88e74ae36942b12"
     "garro_escritor.py" = "f63ac94e9530756463f3070c8ddbccd1b39e5ffccd86a980be30825238c9a8c9"
     "garro_indices.py" = "d5f2f1451dde8099cb21a006b95dfa5af41e79e376bb4972cbc4203f9460e51b"
     "garro_movimientos.py" = "55a202fef5a0d24d5a84c0dea3aa15ab6ab5cebb52f5281c75ad18316e21ff9d"
     "garro_pagos.py" = "6e8dd9fd6958174e5e7b828013f49bc93bbeb214a0eede2298ad9043687c1474"
     "garro_recuperar.py" = "daf51e14803bf670b23a41a5cc6b1a6b1206b06c728d8665c292a8c1b47d7273"
-    "garro_sync.py" = "3c0e3943747a4519300dcc3733ef60c99190b272a8c602fef37cabf0f14b1af1"
+    "garro_sync.py" = "3ac0449be3b1a98bd7c64d6e33293e0f71b4d7773d41ad8da9986d09cd5ce2e0"
     "relevar_compras.py" = "ee9eb74799f97ce01be1a794add4da18836dc5b233d9314ba8e2c66d1e656056"
     "requirements.txt" = "b3e919e8eac4bfae6f8d92ab116ee3fef65ce487bc818cbcbb38228be74e3703"
     "supabase-ca-2021.crt" = "700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7"

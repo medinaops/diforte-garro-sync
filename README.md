@@ -241,7 +241,7 @@ Una propuesta con `imputacion.origen_compra` y `dependencia` nula (la compra nun
 
 ### Cotizaciones (desde la v1.13.0, en una copia de prueba; en la base real, solo las habilitadas)
 
-`garro_cotizaciones.py` (puro) arma una cotización a un cliente con renglones de concepto: cada sillón en el suyo; la banqueta y los mecanismos, siempre aparte; el contrato de la propuesta está al principio de ese archivo. La clase `cotizacion` **no está en la cola** y el escritor se niega a escribirla en la base real (`solo_copia`): se simula con `--archivo`, se escribe con `--archivo --escribir --base COPIA` y se borra con `--deshacer ID --base COPIA --confirmar`.
+`garro_cotizaciones.py` (puro) arma una cotización a un cliente con renglones de concepto: cada sillón en el suyo y la banqueta aparte; los mecanismos, aparte o sumados al sillón según el cliente (lo decide quien arma la propuesta); el contrato de la propuesta está al principio de ese archivo. La clase `cotizacion` **no está en la cola** y el escritor se niega a escribirla en la base real (`solo_copia`): se simula con `--archivo`, se escribe con `--archivo --escribir --base COPIA` y se borra con `--deshacer ID --base COPIA --confirmar`.
 
 **Excepción, desde la v1.14.0:** las propuestas de `HABILITADAS_EN_REAL` (`garro_cotizaciones.py`), cada una autorizada por una persona, se escriben en la base real con `--archivo --escribir` sin `--base`. Lo que se habilita es la huella SHA-256 de la propuesta entera: con otro texto, precio, fecha o cliente se rechaza. También hace falta `CARGAS=1` y `CARGAS_REAL=1`. Queda en el diario con el id `real-...` y se borra con `--deshacer real-... --confirmar`, solo si nadie la tocó en el programa.
 

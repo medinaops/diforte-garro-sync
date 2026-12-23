@@ -35,8 +35,7 @@ RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
 # Las únicas propuestas que se pueden escribir en la base real, cada una autorizada por una persona. Es la huella de la
 # propuesta ENTERA (`huella_propuesta`): si cambia un texto, un precio o la fecha, deja de estar habilitada.
 HABILITADAS_EN_REAL = frozenset({
-    "5b78a9df23f5e29ac7ff08cfe83f2cdd1512fd7bcdf073df84e1659bb721a2cb",  # 23/12/2026: la primera, con los mecanismos aparte
-    "6582625ab97b3f92ba757944009fcd7f620d39ffef8a30b6837e2d8aad4827d6",  # 23/12/2026: prueba con muchos renglones
+    "f4e7394134198bb307d084dfcd4d8c8a3c8a9baaeae8187ea53d50f12e3a801b",  # 23/12/2026: prueba con muchos renglones, sillón completo
 })
 
 COLUMNAS = {
