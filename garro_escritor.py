@@ -8,7 +8,8 @@ de fondos en efectivo o por transferencia) y `garro_pagos.py` (órdenes de pago 
   - Todo o nada: cada comprobante va en UNA transacción con las tablas bloqueadas; si algo no cierra, ROLLBACK.
   - Antes de escribir se verifica que la estructura de las tablas sea exactamente la de la receta y que no haya
     triggers ni reglas. Lo que no está confirmado, no se escribe.
-  - La base real solo se escribe por la cola de Supabase (`--pasada`); a mano solo contra una copia de la base.
+  - La base real solo se escribe por la cola de Supabase (`--pasada`); a mano solo contra una copia de la base, salvo una
+    cotización de `garro_cotizaciones.HABILITADAS_EN_REAL`.
 
 Uso:
     python garro_escritor.py --pasada                         # lo que hace la tarea de cada 5 minutos
@@ -854,12 +855,14 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
         en_commit = True
         con.commit()
         en_commit = False
+        resultado = {"estado": "cargada", "clase": CLASE_COTIZACION, "cotizacion_id": escrito["presupuestos"][0], "escrito": escrito,
+                     "plan": plan.resumen()}
         try:
             diario_escribir("cargada", carga, nombre_base, escrito=escrito)
         except OSError:
             g.escribir_traza()
-        return {"estado": "cargada", "clase": CLASE_COTIZACION, "cotizacion_id": escrito["presupuestos"][0], "escrito": escrito,
-                "plan": plan.resumen()}
+            resultado["aviso"] = "Quedó escrita, pero no se pudo anotar en el diario local: --deshacer no la va a encontrar."
+        return resultado
     except gc.NoCargable as e:
         _rollback(con)
         return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje}

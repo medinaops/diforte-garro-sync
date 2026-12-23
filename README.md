@@ -100,7 +100,7 @@ Lo normal es verlo resuelto en menos de 5 minutos. Un pendiente que no se tomó 
 | `copia_borrar` | `garro_copia.py --borrar` | `base` |
 | `escritor_archivo` | `garro_escritor.py --archivo` con el `payload` en un archivo temporal que se borra | `payload` (objeto, ≤ 20 KB), `escribir` (bool, por defecto `false`), `base` |
 | `comparar` | `comparar_movimientos.py --base ... --humano ... --bot ...` | `base`, `humano` (int), `bot` (int), `otro_tipo` (bool) |
-| `deshacer` | `garro_escritor.py --deshacer ... --base ...` | `carga_id` (solo `copia-...`), `base`, `confirmar` (bool) |
+| `deshacer` | `garro_escritor.py --deshacer ... --base ...` | `carga_id` (`copia-...` con `base`, o `real-...` sin `base`: una cotización habilitada), `confirmar` (bool) |
 | `logs` | últimas N líneas de `garro_sync.log` (y del `.1`) | `lineas` (1 a 400, por defecto 100) |
 | `actualizar` | actualiza el paquete (abajo) | `version` (`vN.N.N`), `sha256_install` (64 hex) |
 
