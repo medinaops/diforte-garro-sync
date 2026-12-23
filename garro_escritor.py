@@ -2109,6 +2109,9 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         cotizacion = escrito["clase"] == CLASE_COTIZACION
         if copia is None and cotizacion != _es_carga_real(carga_id):
             raise ErrorDeshacer("solo_copia", "En la base real solo se deshace una cotización habilitada (real-...).")
+        # Se puede pedir a distancia, así que respeta el mismo interruptor que la escritura (ver qué borraría, no).
+        if cotizacion and copia is None and confirmar and not _escritura_real_encendida(cfg):
+            raise ErrorDeshacer("apagada", "La escritura en la base real está apagada en esta PC (CARGAS y CARGAS_REAL).")
         tablas = gct.TABLAS_ESCRITO if cotizacion else gm.TABLAS_ESCRITO if movimiento else gp.TABLAS_ESCRITO if pago else TABLAS_ESCRITO
         con = conectar_garro(cfg, solo_lectura=not confirmar, base=copia)
         cur = con.cursor()

@@ -220,6 +220,16 @@ class DeshacerEnReal(unittest.TestCase):
         cola.assert_not_called()
         con.assert_called_once_with(CFG, solo_lectura=True, base=None)
 
+    def test_con_la_escritura_real_apagada_solo_informa(self):
+        apagada = {**CFG, "CARGAS_REAL": "0"}
+        with mock.patch.object(ge, "diario_ultimo", return_value={"evento": "cargada", "escrito": self.ESCRITO}), \
+                mock.patch.object(ge, "conectar_garro", side_effect=ge.ErrorDeshacer("llego", "")) as con:
+            self.assertEqual(ge.deshacer(apagada, "real-5", True)["codigo"], "apagada")
+            con.assert_not_called()
+            self.assertEqual(ge.deshacer(apagada, "real-5", False)["codigo"], "llego")
+            self.assertEqual(ge.deshacer(CFG, "real-5", True)["codigo"], "llego")
+            self.assertEqual(ge.deshacer(apagada, "copia-5", True, "gestion_prueba")["codigo"], "llego")
+
     def test_toma_las_filas_antes_de_comparar(self):
         cur = mock.MagicMock()
         cur.fetchone.return_value = None  # corta en «no existe», justo después de los bloqueos
