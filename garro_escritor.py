@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import sys
+import re
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -60,9 +61,12 @@ CLASES_DE_LA_COLA = (CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO)
 # Las clases que se piden a la cola, en el orden de la función; si el servidor no conoce alguna, se pide con menos.
 CLASES_SIN_PAGO = (CLASE_COMPRA, CLASE_MOVIMIENTO)
 COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS, **gp.COLUMNAS, **gct.COLUMNAS}
-# Las cotizaciones NO son una clase de la cola: solo se simulan, o se escriben en una copia de prueba (--archivo --base).
+# Las cotizaciones NO son una clase de la cola: se simulan, se escriben en una copia de prueba (--archivo --base) o, solo
+# las de `gct.HABILITADAS_EN_REAL`, en la base real (--archivo --escribir sin --base).
 CLASE_COTIZACION = gct.CLASE
 LOCK_TABLAS_COTIZACION = "LOCK TABLE presupuestos IN SHARE ROW EXCLUSIVE MODE"
+# Id en el diario de una cotización escrita en la base real: no tiene número de cola.
+RE_CARGA_REAL = re.compile(r"real-[0-9]{1,12}")
 
 # Orden de las tablas hijas en `escrito` (y, al revés, el de borrado).
 TABLAS_ESCRITO = (
@@ -707,10 +711,14 @@ def verificar_movimiento(cur, plan: gm.Plan, escrito: dict) -> None:
         raise AssertionError("Hay un asiento colgado del movimiento: el plan no tenía ninguno.")
 
 
-# ------------------------------------------------------------------ cotizaciones (solo en una copia)
+# ------------------------------------------------------------------ cotizaciones (en una copia, o las habilitadas en real)
 
 def _es_base_real(cfg: dict[str, str], base: str | None) -> bool:
     return base is None or str(base).strip().lower() == str(cfg.get("GARRO_BASE", "")).strip().lower()
+
+
+def _es_carga_real(carga_id) -> bool:
+    return isinstance(carga_id, str) and RE_CARGA_REAL.fullmatch(carga_id) is not None
 
 
 def leer_referencias_cotizacion(cur, propuesta, cfg: dict[str, str], largos: dict[str, int | None]) -> gct.Referencias:
@@ -814,10 +822,12 @@ def verificar_cotizacion(cur, plan: gct.Plan, escrito: dict) -> None:
 
 
 def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco: bool, ahora: datetime, base: str | None) -> dict:
-    """Simula una cotización (en cualquier base, solo lectura) o la escribe, SOLO en una copia de prueba."""
-    if not en_seco and _es_base_real(cfg, base):
+    """Simula una cotización (en cualquier base, solo lectura) o la escribe: en una copia de prueba o, si es una de las
+    habilitadas y vino por --archivo (id `real-...`), en la base real."""
+    if not en_seco and _es_base_real(cfg, base) and not (
+            base is None and _es_carga_real(carga.get("id")) and gct.habilitada_en_real(propuesta)):
         return {"estado": "rechazada", "codigo": "solo_copia",
-                "motivo": "Las cotizaciones solo se escriben en una copia de prueba: en la base real se cargan a mano."}
+                "motivo": "Esta cotización no está habilitada en la base real: se escribe en una copia de prueba o se carga a mano."}
     con, en_commit = None, False
     try:
         con = conectar_garro(cfg, solo_lectura=en_seco, base=base)
@@ -1891,11 +1901,13 @@ COLUMNAS_QUE_APUNTAN_COTIZACION = {
 
 def _escrito_de_la_carga(cfg: dict[str, str], carga_id, copia: str | None) -> dict:
     """`escrito` de una carga ya cargada. En la base real manda la cola (tiene que responder y decir «cargada»;
-    sin diario de reemplazo). En una copia nunca se toca la cola: se usa el diario, solo las entradas de esa base."""
-    if copia is not None:
-        ultimo = diario_ultimo(carga_id, ("cargada", "deshecha"), copia)
+    sin diario de reemplazo). En una copia nunca se toca la cola: se usa el diario, solo las entradas de esa base.
+    Una cotización habilitada en real (`real-...`) tampoco pasó por la cola: también manda el diario."""
+    if copia is not None or _es_carga_real(carga_id):
+        base = _base_de(cfg, copia)
+        ultimo = diario_ultimo(carga_id, ("cargada", "deshecha"), base)
         if ultimo is None:
-            raise ErrorDeshacer("sin_escrito", f"No hay registro de la carga {carga_id} en la base {copia}.")
+            raise ErrorDeshacer("sin_escrito", f"No hay registro de la carga {carga_id} en la base {base}.")
         if ultimo["evento"] == "deshecha":
             raise ErrorDeshacer("ya_deshecha", f"La carga {carga_id} ya está deshecha.")
         if not isinstance(ultimo.get("escrito"), dict):
@@ -2087,8 +2099,8 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
         escrito = _normalizar_escrito(_escrito_de_la_carga(cfg, carga_id, copia))
         movimiento, pago = escrito["clase"] == CLASE_MOVIMIENTO, escrito["clase"] == CLASE_PAGO
         cotizacion = escrito["clase"] == CLASE_COTIZACION
-        if cotizacion and copia is None:
-            raise ErrorDeshacer("solo_copia", "Una cotización solo se deshace en una copia de prueba.")
+        if copia is None and cotizacion != _es_carga_real(carga_id):
+            raise ErrorDeshacer("solo_copia", "En la base real solo se deshace una cotización habilitada (real-...).")
         tablas = gct.TABLAS_ESCRITO if cotizacion else gm.TABLAS_ESCRITO if movimiento else gp.TABLAS_ESCRITO if pago else TABLAS_ESCRITO
         con = conectar_garro(cfg, solo_lectura=not confirmar, base=copia)
         cur = con.cursor()
@@ -2175,7 +2187,7 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
             diario_escribir("deshecha", {"id": carga_id, "clave": None}, nombre_base, escrito=escrito)
         except OSError:
             g.decir(f"{_ahora_txt()} (cargas) AVISO: no se pudo anotar en el diario local la carga {carga_id} deshecha.")
-        if copia is None:
+        if copia is None and not cotizacion:
             aviso = f"borrado en Garro; la cola NO quedó actualizada: carga {carga_id}"
             try:
                 cola_resolver(cfg, carga_id, "deshecha", resultado)
@@ -2268,14 +2280,14 @@ def comprobar_estructura(cfg: dict[str, str], base: str | None = None) -> dict:
                 "proximo_numero": rp.siguiente_nro_pago}}
 
 
-def _cargar_archivo(ruta: str) -> dict:
+def _cargar_archivo(ruta: str, prefijo: str = "copia") -> dict:
     with open(ruta, encoding="utf-8") as f:
         datos = json.load(f)
     if not isinstance(datos, dict):
         raise ValueError("El archivo tiene que ser un objeto JSON.")
     payload = datos["payload"] if isinstance(datos.get("payload"), dict) else datos
-    # Id propio en el diario (para poder deshacerla): las cargas a mano en una copia no tienen número de cola.
-    return {"id": f"copia-{int(time.time())}", "clave": str(datos.get("clave") or "archivo"), "modo": "en_seco",
+    # Id propio en el diario (para poder deshacerla): las cargas por archivo no tienen número de cola.
+    return {"id": f"{prefijo}-{int(time.time())}", "clave": str(datos.get("clave") or "archivo"), "modo": "en_seco",
             "retomada": False, "payload": payload}
 
 
@@ -2290,7 +2302,7 @@ def main(argv: list[str] | None = None) -> int:
     grupo.add_argument("--archivo", metavar="CARGA.JSON", help="planifica esa carga contra Garro en solo lectura")
     grupo.add_argument("--deshacer", metavar="N", help="borra lo que escribió la carga N (en una copia: el id que mostró al escribir)")
     grupo.add_argument("--estructura", action="store_true", help="prueba la instalación (solo lectura)")
-    ap.add_argument("--escribir", action="store_true", help="con --archivo: la escribe, solo en una copia (--base)")
+    ap.add_argument("--escribir", action="store_true", help="con --archivo: la escribe, en una copia (--base) o, sin --base, solo una cotización habilitada en real")
     ap.add_argument("--confirmar", action="store_true", help="con --deshacer: borra de verdad")
     ap.add_argument("--base", help="otra base (una copia) en lugar de GARRO_BASE")
     ap.add_argument("--config", default=os.path.join(AQUI, g.ARCHIVO_CONFIG))
@@ -2320,11 +2332,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(resultado, ensure_ascii=False, indent=2, default=str))
             return 0 if resultado["estado"] in ("sin_confirmar", "deshecha") else 1
         # --archivo
-        if args.escribir and (not args.base or args.base == cfg.get("GARRO_BASE")):
+        carga = _cargar_archivo(args.archivo, "copia" if args.base or not args.escribir else "real")
+        habilitada = args.base is None and gct.habilitada_en_real(carga["payload"].get("propuesta"))
+        if args.escribir and not habilitada and (not args.base or args.base == cfg.get("GARRO_BASE")):
             print("Rechazado: --escribir solo se permite con --base de una COPIA distinta de la base real "
-                  "(la base real se escribe únicamente por la cola).")
+                  "(la base real se escribe por la cola, salvo una cotización habilitada).")
             return 2
-        carga = _cargar_archivo(args.archivo)
         resultado = cargar_una(cfg, carga, en_seco=not args.escribir, base=args.base)
         if args.escribir:
             resultado["carga_id"] = carga["id"]  # para deshacerla: --deshacer ID --base COPIA

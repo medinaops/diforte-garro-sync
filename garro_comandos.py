@@ -6,8 +6,9 @@ nube ya validó la forma; acá se valida todo otra vez), lo corre con el mismo P
 Reglas que no se negocian:
   - No hay comandos libres: cada tipo tiene su validador (rechaza claves desconocidas) y arma una LISTA de
     argumentos para un script del propio paquete. Nunca se arma un texto para un shell.
-  - Nunca se escribe en la base real de Garro. Lo que escribe (`escritor_archivo` con escribir, `deshacer`,
-    `copia_crear`, `copia_borrar`) solo acepta el nombre de una copia de prueba, distinta de GARRO_BASE.
+  - No se escribe en la base real de Garro. Lo que escribe (`escritor_archivo` con escribir, `deshacer`,
+    `copia_crear`, `copia_borrar`) solo acepta el nombre de una copia de prueba, distinta de GARRO_BASE. Única excepción:
+    las cotizaciones de `garro_cotizaciones.HABILITADAS_EN_REAL` (la propuesta exacta) y deshacer una de ellas (`real-...`).
   - Antes de subir cualquier salida se reemplaza por *** cada valor secreto de la configuración.
   - Un comando que falla resuelve `error` con su salida; no toca la copia de datos ni las cargas.
   - Lo tomado nunca se vuelve a correr (si el proceso muere, el servidor lo pasa a `sin_respuesta` a los 60 min).
@@ -38,6 +39,7 @@ from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 import garro_actualizar as ga
 import garro_copia as gcopia
+import garro_cotizaciones as gct
 import garro_escritor as ge
 import garro_recuperar as gr
 import garro_sync as g
@@ -165,8 +167,8 @@ def _validar(tipo, args, cfg: dict[str, str]) -> dict:
             raise ErrorComando("payload supera 20 KB")
         escribir = _booleano(a, "escribir")
         base = validar_base(a["base"], cfg) if "base" in a else None
-        if escribir and base is None:
-            raise ErrorComando("escribir=true solo con la base de una copia: nunca se escribe en la base real")
+        if escribir and base is None and not gct.habilitada_en_real(a["payload"].get("propuesta")):
+            raise ErrorComando("escribir=true sin la base de una copia: solo una cotización habilitada se escribe en la base real")
         return {"payload": a["payload"], "escribir": escribir, "base": base}
     if tipo == "comparar":
         a = _solo(args, ("base", "humano", "bot", "otro_tipo", "clase"), ("base", "humano", "bot"))
@@ -178,7 +180,11 @@ def _validar(tipo, args, cfg: dict[str, str]) -> dict:
                 raise ErrorComando("otro_tipo solo aplica a los movimientos de fondos")
         return salida
     if tipo == "deshacer":
-        a = _solo(args, ("carga_id", "base", "confirmar"), ("carga_id", "base"))
+        a = _solo(args, ("carga_id", "base", "confirmar"), ("carga_id",))
+        if "base" not in a and ge._es_carga_real(a["carga_id"]):
+            return {"carga_id": a["carga_id"], "base": None, "confirmar": _booleano(a, "confirmar")}
+        if "base" not in a:
+            raise ErrorComando("faltan argumentos: base")
         if not isinstance(a["carga_id"], str) or not RE_CARGA_COPIA.fullmatch(a["carga_id"]):
             raise ErrorComando("carga_id: solo cargas de una copia (copia-...)")
         return {"carga_id": a["carga_id"], "base": validar_base(a["base"], cfg), "confirmar": _booleano(a, "confirmar")}
@@ -233,7 +239,9 @@ def armar(tipo: str, a: dict, *, python: str, aqui: str, config: str, archivo: s
             argv.append("--otro-tipo")
         return [argv + cfg_arg]
     if tipo == "deshacer":
-        argv = [python, s("garro_escritor.py"), "--deshacer", a["carga_id"], "--base", a["base"]]
+        argv = [python, s("garro_escritor.py"), "--deshacer", a["carga_id"]]
+        if a["base"]:
+            argv += ["--base", a["base"]]
         if a["confirmar"]:
             argv.append("--confirmar")
         return [argv + cfg_arg]

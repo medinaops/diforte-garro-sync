@@ -3,7 +3,8 @@
 Decide QUÉ filas habría que escribir para una cotización a un cliente, igual que las escribe el programa cuando una
 persona la carga a mano con renglones de concepto (texto libre). Puro: no abre conexiones ni escribe nada.
 
-SOLO PARA COPIAS DE PRUEBA: `garro_escritor.py` nunca escribe esta clase en la base real (ni por la cola).
+SOLO PARA COPIAS DE PRUEBA, salvo las propuestas de `HABILITADAS_EN_REAL`: `garro_escritor.py` no escribe ninguna otra
+cotización en la base real (y ninguna por la cola).
 
 Contrato de la propuesta (`payload.propuesta`):
     clase = "cotizacion", cliente_id, pedido ("PED-2026-0001"), fecha y vigencia (AAAA-MM-DD), descuento_pct (7 = 7 % de
@@ -13,6 +14,8 @@ Contrato de la propuesta (`payload.propuesta`):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -28,6 +31,11 @@ MAX_RENGLONES = 100
 TOPE_IMPORTE = 1e10
 MAX_DIAS = 366
 RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
+# Las únicas propuestas que se pueden escribir en la base real, cada una autorizada por una persona. Es la huella de la
+# propuesta ENTERA (`huella_propuesta`): si cambia un texto, un precio o la fecha, deja de estar habilitada.
+HABILITADAS_EN_REAL = frozenset({
+    "3a080490a18840ec77221690636011231130ef34bc58b4679a2e49571cc4f166",  # 23/12/2026: primera prueba en real
+})
 
 COLUMNAS = {
     "presupuestos": (
@@ -101,6 +109,14 @@ class Plan:
             "descuento": self.cotizacion["porc_desc_presupuesto"], "renglones": len(self.items), "total": self.total,
             "conceptos": [i["concepto"] for i in self.items], "asiento": False, "avisos": list(self.avisos),
         }
+
+
+def huella_propuesta(propuesta: dict) -> str:
+    return hashlib.sha256(json.dumps(propuesta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def habilitada_en_real(propuesta) -> bool:
+    return isinstance(propuesta, dict) and huella_propuesta(propuesta) in HABILITADAS_EN_REAL
 
 
 def total_de(items: list[dict], descuento: float) -> float:

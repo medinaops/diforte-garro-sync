@@ -76,7 +76,7 @@ class Validacion(unittest.TestCase):
         invalido(self, "escritor_archivo", {"payload": "x"})
         invalido(self, "escritor_archivo", {"payload": {}, "escribir": "true"}, texto="true o false")
         invalido(self, "escritor_archivo", {"payload": {}, "escribir": 1})
-        invalido(self, "escritor_archivo", {"payload": {}, "escribir": True}, texto="nunca se escribe en la base real")
+        invalido(self, "escritor_archivo", {"payload": {}, "escribir": True}, texto="solo una cotización habilitada")
         invalido(self, "escritor_archivo", {"payload": {}, "escribir": True, "base": None})
         invalido(self, "escritor_archivo", {"payload": {}, "escribir": True, "base": "GestionIntegral"})
         invalido(self, "escritor_archivo", {"payload": {}, "escribir": True, "base": "gestion_prueba"}, {**CFG, "GARRO_BASE": "gestion_prueba"})

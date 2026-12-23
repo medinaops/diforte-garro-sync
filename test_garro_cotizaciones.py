@@ -1,6 +1,9 @@
 """Tests de las cotizaciones (garro_cotizaciones.py, su rama del escritor y su comparador): sin base ni red. Datos inventados."""
 
 import copy
+import json
+import os
+import tempfile
 import unittest
 from datetime import date, datetime
 from unittest import mock
@@ -95,6 +98,112 @@ class SoloCopia(unittest.TestCase):
             gcom.validar("escritor_archivo", {"payload": {}, "escribir": True}, CFG)
         a = gcom.validar("comparar", {"base": "gestion_prueba", "humano": 1, "bot": 2, "clase": "cotizacion"}, CFG)
         self.assertIn("comparar_cotizaciones.py", gcom.armar("comparar", a, python="p", aqui="/x", config="c")[0][1])
+
+
+class HabilitadaEnReal(unittest.TestCase):
+    """Solo la propuesta exacta que autorizó una persona llega a la base real; todo lo demás sigue rechazado."""
+
+    def setUp(self):
+        habilitadas = mock.patch.object(gct, "HABILITADAS_EN_REAL", frozenset({gct.huella_propuesta(propuesta())}))
+        habilitadas.start()
+        self.addCleanup(habilitadas.stop)
+
+    def cargar(self, p, base=None, carga_id="real-1", **carga):
+        with mock.patch.object(ge, "conectar_garro", side_effect=ge.gc.NoCargable("llego", "")) as con:
+            return ge.cargar_una(CFG, {"id": carga_id, "payload": {"propuesta": p}, **carga}, False, AHORA, base), con
+
+    def test_la_huella_es_de_la_propuesta_entera(self):
+        self.assertEqual(gct.huella_propuesta(propuesta()), gct.huella_propuesta(json.loads(json.dumps(propuesta()))))
+        self.assertEqual(gct.huella_propuesta(dict(reversed(list(propuesta().items())))), gct.huella_propuesta(propuesta()))
+        for vacia in (None, [], "x", {}):
+            self.assertFalse(gct.habilitada_en_real(vacia))
+
+    def test_solo_la_exacta_llega_a_la_base_real(self):
+        r, con = self.cargar(propuesta())
+        self.assertEqual(r["codigo"], "llego")
+        con.assert_called_once_with(CFG, solo_lectura=False, base=None)
+        renglones = propuesta()["renglones"]
+        for cambio in ({"total": 225.07}, {"pedido": "PED-2026-0002"}, {"cliente_id": 6}, {"fecha": "2026-12-29"}, {"extra": 1},
+                       {"parecidas_aceptadas": [1]}, {"renglones": [{**renglones[0], "descripcion": "OTRO"}, renglones[1]]}):
+            with self.subTest(cambio=cambio):
+                r, con = self.cargar(propuesta(**cambio))
+                self.assertEqual(r["codigo"], "solo_copia")
+                con.assert_not_called()
+
+    def test_ni_por_la_cola_ni_nombrando_la_base(self):
+        for args in ({"carga_id": 7}, {"carga_id": "copia-1"}, {"carga_id": "real-x"}, {"base": "gestion"}):
+            with self.subTest(args=args):
+                r, con = self.cargar(propuesta(), **args)
+                self.assertEqual(r["codigo"], "solo_copia")
+                con.assert_not_called()
+        r, con = self.cargar(propuesta(), clase="compra")
+        self.assertEqual(r["codigo"], "clase")
+        con.assert_not_called()
+
+    def test_linea_de_comandos(self):
+        def correr(p, *extra):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(ge.g, "leer_archivo", return_value=CFG), \
+                    mock.patch("builtins.print"), \
+                    mock.patch.object(ge, "cargar_una", return_value={"estado": "cargada"}) as carga:
+                ruta = os.path.join(d, "c.json")
+                with open(ruta, "w", encoding="utf-8") as f:
+                    json.dump({"payload": {"propuesta": p}}, f)
+                return ge.main(["--archivo", ruta, *extra]), carga
+        codigo, carga = correr(propuesta(), "--escribir")
+        self.assertEqual(codigo, 0)
+        self.assertRegex(carga.call_args.args[1]["id"], r"^real-[0-9]+$")
+        self.assertFalse(carga.call_args.kwargs["en_seco"])
+        for p, extra in ((propuesta(total=1), ["--escribir"]), (propuesta(), ["--escribir", "--base", "gestion"]),
+                         ({"clase": "compra"}, ["--escribir"])):
+            codigo, carga = correr(p, *extra)
+            self.assertEqual(codigo, 2)
+            carga.assert_not_called()
+        for extra in ([], ["--escribir", "--base", "gestion_prueba"]):  # simular y la copia siguen igual
+            codigo, carga = correr(propuesta(), *extra)
+            self.assertRegex(carga.call_args.args[1]["id"], r"^copia-[0-9]+$")
+
+    def test_comando_remoto(self):
+        a = gcom.validar("escritor_archivo", {"payload": {"propuesta": propuesta()}, "escribir": True}, CFG)
+        argv = gcom.armar("escritor_archivo", a, python="p", aqui="/x", config="c", archivo="f")[0]
+        self.assertIn("--escribir", argv)
+        self.assertNotIn("--base", argv)
+        for payload in ({"propuesta": propuesta(total=1)}, {}, {"propuesta": None}):
+            with self.assertRaises(gcom.ErrorComando):
+                gcom.validar("escritor_archivo", {"payload": payload, "escribir": True}, CFG)
+        argv = gcom.armar("deshacer", gcom.validar("deshacer", {"carga_id": "real-5"}, CFG), python="p", aqui="/x", config="c")[0]
+        self.assertEqual(argv[2:4], ["--deshacer", "real-5"])
+        self.assertNotIn("--base", argv)
+        self.assertNotIn("--confirmar", argv)
+        for malo in ({"carga_id": "copia-5"}, {"carga_id": 5}, {"carga_id": "real-5", "base": "gestion_prueba"}, {"carga_id": "real-5; x"}):
+            with self.assertRaises(gcom.ErrorComando):
+                gcom.validar("deshacer", malo, CFG)
+
+
+class DeshacerEnReal(unittest.TestCase):
+    ESCRITO = {"clase": "cotizacion", "presupuestos": [1], "presupuestos_x_clientes": [2], "items_presupuesto": [3],
+               "conceptos_presupuestos": [4], "conceptos_x_items_presupuesto": [5], "huella": "h"}
+
+    def deshacer(self, carga_id, escrito, base=None):
+        ultimo = {"evento": "cargada", "escrito": escrito}
+        with mock.patch.object(ge, "diario_ultimo", return_value=ultimo) as diario, \
+                mock.patch.object(ge, "cola_leer", return_value={"estado": "cargada", "resultado": {"escrito": escrito}}) as cola, \
+                mock.patch.object(ge, "conectar_garro", side_effect=ge.ErrorDeshacer("llego", "")) as con:
+            return ge.deshacer(CFG, carga_id, False, base), diario, cola, con
+
+    def test_manda_el_diario_de_la_base_real(self):
+        r, diario, cola, con = self.deshacer("real-5", self.ESCRITO)
+        self.assertEqual(r["codigo"], "llego")
+        self.assertEqual(diario.call_args.args[2], "gestion")
+        cola.assert_not_called()
+        con.assert_called_once_with(CFG, solo_lectura=True, base=None)
+
+    def test_lo_demas_sigue_rechazado(self):
+        compra = {"clase": "compra", "comprobantes_compras": [1], "huella": "h"}
+        for carga_id, escrito in ((7, self.ESCRITO), ("real-5", compra)):
+            with self.subTest(carga_id=carga_id):
+                r, _, _, con = self.deshacer(carga_id, escrito)
+                self.assertEqual(r["codigo"], "solo_copia")
+                con.assert_not_called()
 
 
 class Comparador(unittest.TestCase):
