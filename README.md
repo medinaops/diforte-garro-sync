@@ -241,14 +241,15 @@ Una propuesta con `imputacion.origen_compra` y `dependencia` nula (la compra nun
 
 ### Cotizaciones (desde la v1.13.0, en una copia de prueba; en la base real, solo las habilitadas)
 
-`garro_cotizaciones.py` (puro) arma una cotización a un cliente con **un renglón de concepto por unidad pedida**; el contrato de la propuesta está al principio de ese archivo. La clase `cotizacion` **no está en la cola** y el escritor se niega a escribirla en la base real (`solo_copia`): se simula con `--archivo`, se escribe con `--archivo --escribir --base COPIA` y se borra con `--deshacer ID --base COPIA --confirmar`.
+`garro_cotizaciones.py` (puro) arma una cotización a un cliente con renglones de concepto: cada sillón en el suyo; la banqueta y los mecanismos, siempre aparte; el contrato de la propuesta está al principio de ese archivo. La clase `cotizacion` **no está en la cola** y el escritor se niega a escribirla en la base real (`solo_copia`): se simula con `--archivo`, se escribe con `--archivo --escribir --base COPIA` y se borra con `--deshacer ID --base COPIA --confirmar`.
 
 **Excepción, desde la v1.14.0:** las propuestas de `HABILITADAS_EN_REAL` (`garro_cotizaciones.py`), cada una autorizada por una persona, se escriben en la base real con `--archivo --escribir` sin `--base`. Lo que se habilita es la huella SHA-256 de la propuesta entera: con otro texto, precio, fecha o cliente se rechaza. También hace falta `CARGAS=1` y `CARGAS_REAL=1`. Queda en el diario con el id `real-...` y se borra con `--deshacer real-... --confirmar`, solo si nadie la tocó en el programa.
 
 - Escribe `presupuestos`, `presupuestos_x_clientes`, `items_presupuesto`, `conceptos_presupuestos` y `conceptos_x_items_presupuesto`. Sin asiento. Neto = precio final / (1 + IVA) con todos los decimales; el descuento de cabecera va en negativo; el número de pedido, en la observación.
+- Hasta 25 renglones (el tope del programa) y sin descripciones repetidas: lo igual va en un renglón, con la cantidad. Con `prueba: true` la observación empieza con «PRUEBA NO FACTURAR».
 - Rechaza: un renglón sin precio, un total que no cierra, un texto más largo que la columna (no recorta), el mismo pedido ya cargado y otra cotización del cliente con la misma fecha (salvo que su número venga en `parecidas_aceptadas`).
 - `dias_entrega` (columna que el programa agregó a fines de 2026; desde la v1.13.1): se escribe el valor más común de las últimas 50 cotizaciones cargadas por personas, y el plan lo avisa.
-- Sin confirmar: si el programa junta renglones de concepto iguales al reabrirla. `comparar_cotizaciones.py --perfil` cuenta cómo se guardan las columnas y los repetidos; `--base COPIA --humano ID --bot ID` compara campo por campo.
+- `comparar_cotizaciones.py --perfil` cuenta cómo se guardan las columnas y los repetidos; `--base COPIA --humano ID --bot ID` compara campo por campo.
 
 ### Copia de prueba de la base
 

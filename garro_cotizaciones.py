@@ -9,7 +9,8 @@ cotización en la base real (y ninguna por la cola).
 Contrato de la propuesta (`payload.propuesta`):
     clase = "cotizacion", cliente_id, pedido ("PED-2026-0001"), fecha y vigencia (AAAA-MM-DD), descuento_pct (7 = 7 % de
     descuento), renglones [{descripcion, cantidad, precio_final (con IVA, por unidad), iva}], total (lo que se cobra, con IVA
-    y descuento), requiere_revision = false, parecidas_aceptadas = [ids de cotizaciones del cliente ya revisadas] (opcional).
+    y descuento), requiere_revision = false, parecidas_aceptadas = [ids de cotizaciones del cliente ya revisadas] (opcional),
+    prueba = true (opcional): la observación lo dice, para que nadie la facture.
 """
 
 from __future__ import annotations
@@ -27,14 +28,15 @@ CLASE = "cotizacion"
 MONEDA_PESOS = 1
 ESTADO = "PENDIENTE"
 IVAS = (0.0, 21.0)
-MAX_RENGLONES = 100
+MAX_RENGLONES = 25  # el tope del programa («Items del comprobante: 2 de 25»); ninguna de las existentes lo pasa
 TOPE_IMPORTE = 1e10
 MAX_DIAS = 366
 RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
 # Las únicas propuestas que se pueden escribir en la base real, cada una autorizada por una persona. Es la huella de la
 # propuesta ENTERA (`huella_propuesta`): si cambia un texto, un precio o la fecha, deja de estar habilitada.
 HABILITADAS_EN_REAL = frozenset({
-    "3a080490a18840ec77221690636011231130ef34bc58b4679a2e49571cc4f166",  # 23/12/2026: primera prueba en real
+    "5b78a9df23f5e29ac7ff08cfe83f2cdd1512fd7bcdf073df84e1659bb721a2cb",  # 23/12/2026: la primera, con los mecanismos aparte
+    "6582625ab97b3f92ba757944009fcd7f620d39ffef8a30b6837e2d8aad4827d6",  # 23/12/2026: prueba con muchos renglones
 })
 
 COLUMNAS = {
@@ -191,6 +193,9 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
     fecha, vigencia = _fecha(p.get("fecha"), "fecha"), _fecha(p.get("vigencia"), "fecha de vigencia")
     if abs((fecha - ahora.date()).days) > MAX_DIAS or not 0 <= (vigencia - fecha).days <= MAX_DIAS:
         raise NoCargable("fecha", "La fecha está muy lejos de hoy o la vigencia es anterior a la fecha.")
+    prueba = p.get("prueba", False)
+    if not isinstance(prueba, bool):
+        raise NoCargable("prueba", "prueba tiene que ser true o false.")
     descuento = _numero(p.get("descuento_pct"))
     if descuento is None or not 0 <= descuento < 100:
         raise NoCargable("descuento", "El descuento tiene que ser un porcentaje de 0 a menos de 100.")
@@ -199,6 +204,10 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
     if not isinstance(crudos, list) or not 1 <= len(crudos) <= MAX_RENGLONES:
         raise NoCargable("renglones", f"La cotización tiene que traer entre 1 y {MAX_RENGLONES} renglones.")
     items = [_item(n, crudo, ref.largos) for n, crudo in enumerate(crudos, 1)]
+    conceptos = [i["concepto"].casefold() for i in items]
+    if len(set(conceptos)) != len(conceptos):
+        # El programa junta los renglones iguales al reabrirla y cambia el total: van en uno solo, con la cantidad.
+        raise NoCargable("renglon_repetido", "Hay renglones con la misma descripción: van juntos, con la cantidad total.")
     porc = -descuento if descuento else 0.0
     total, pedido_total = total_de(items, porc), _numero(p.get("total"))
     if pedido_total is None or abs(round(total * 100) - round(pedido_total * 100)) > 1:
@@ -216,7 +225,8 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
 
     cotizacion = {
         "fec_presupuesto": fecha,
-        "obs_presupuesto": _con_largo(f"PEDIDO {pedido}", "presupuestos.obs_presupuesto", ref.largos, "pedido", "La observación"),
+        "obs_presupuesto": _con_largo(f"{'PRUEBA NO FACTURAR - ' if prueba else ''}PEDIDO {pedido}", "presupuestos.obs_presupuesto",
+                                      ref.largos, "pedido", "La observación"),
         "fec_vig_presupuesto": vigencia,
         "fk_id_operario": ref.operario_id,
         "porc_desc_presupuesto": porc,

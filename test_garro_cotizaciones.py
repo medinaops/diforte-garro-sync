@@ -43,7 +43,7 @@ class Planificador(unittest.TestCase):
     def test_plan(self):
         plan = gct.planificar(propuesta(), ref(), AHORA)
         self.assertEqual(plan.total, 225.06)
-        self.assertEqual([i["concepto"] for i in plan.items], ["SILLÓN UNO G1", "SILLON UNO G1"])  # los repetidos no se juntan
+        self.assertEqual([i["concepto"] for i in plan.items], ["SILLÓN UNO G1", "SILLON UNO G1"])
         self.assertAlmostEqual(plan.items[0]["fila"]["imp_neto_item_presupuesto"], 100)
         self.assertEqual((plan.cotizacion["porc_desc_presupuesto"], plan.cotizacion["obs_presupuesto"]), (-7, "PEDIDO PED-2026-0001"))
 
@@ -70,6 +70,23 @@ class Planificador(unittest.TestCase):
                 self.rechaza(codigo, propuesta(**cambio))
         self.rechaza("cliente", cliente={"id": 5, "razon_social": "X", "activo": False})
         self.rechaza("sin_operario", operario_id=None)
+
+    def test_tope_de_renglones_y_repetidos(self):
+        def con(n):
+            return propuesta(descuento_pct=0, total=121 * n, renglones=[{"descripcion": f"SILLON {i}", "cantidad": 1, "precio_final": 121, "iva": 21} for i in range(n)])
+        self.assertEqual(len(gct.planificar(con(25), ref(), AHORA).items), 25)
+        self.rechaza("renglones", con(26))
+        dos = con(2)
+        dos["renglones"][1]["descripcion"] = "  sillon   0 "
+        self.rechaza("renglon_repetido", dos)
+
+    def test_prueba_lo_dice_en_la_observacion(self):
+        plan = gct.planificar(propuesta(prueba=True), ref(), AHORA)
+        self.assertEqual(plan.cotizacion["obs_presupuesto"], "PRUEBA NO FACTURAR - PEDIDO PED-2026-0001")
+        self.assertEqual(gct.planificar(propuesta(prueba=False), ref(), AHORA).cotizacion["obs_presupuesto"], "PEDIDO PED-2026-0001")
+        self.rechaza("prueba", propuesta(prueba="si"))
+        # Mientras esté la de prueba, el pedido figura como cargado.
+        self.rechaza("ya_cargado", existentes=[{"id": 77, "obs": plan.cotizacion["obs_presupuesto"], "fecha": None, "estado": "PENDIENTE", "del_cliente": True}])
 
     def test_duplicados(self):
         otra = {"id": 77, "obs": "", "fecha": date(2026, 12, 28), "estado": "PENDIENTE", "del_cliente": True}
