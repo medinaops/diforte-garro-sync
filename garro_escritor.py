@@ -717,6 +717,10 @@ def _es_base_real(cfg: dict[str, str], base: str | None) -> bool:
     return base is None or str(base).strip().lower() == str(cfg.get("GARRO_BASE", "")).strip().lower()
 
 
+def _escritura_real_encendida(cfg: dict[str, str]) -> bool:
+    return all(cfg.get(k, "0").strip() == "1" for k in ("CARGAS", "CARGAS_REAL"))
+
+
 def _es_carga_real(carga_id) -> bool:
     return isinstance(carga_id, str) and RE_CARGA_REAL.fullmatch(carga_id) is not None
 
@@ -828,6 +832,10 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
             base is None and _es_carga_real(carga.get("id")) and gct.habilitada_en_real(propuesta)):
         return {"estado": "rechazada", "codigo": "solo_copia",
                 "motivo": "Esta cotización no está habilitada en la base real: se escribe en una copia de prueba o se carga a mano."}
+    if not en_seco and _es_base_real(cfg, base) and not _escritura_real_encendida(cfg):
+        return {"estado": "rechazada", "codigo": "apagada",
+                "motivo": "La escritura en la base real está apagada en esta PC (CARGAS y CARGAS_REAL)."}
+    nombre_base = _base_de(cfg, base)  # el diario va con el nombre resuelto: es el que busca deshacer
     con, en_commit = None, False
     try:
         con = conectar_garro(cfg, solo_lectura=en_seco, base=base)
@@ -839,7 +847,7 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
         if en_seco:
             con.rollback()
             return {"estado": "simulada", "plan": plan.resumen()}
-        diario_escribir("intento", carga, base, total=plan.total)
+        diario_escribir("intento", carga, nombre_base, total=plan.total)
         escrito = escribir_cotizacion(cur, plan)
         verificar_cotizacion(cur, plan, escrito)
         escrito["huella"] = huella(cur, escrito, gct.TABLAS_ESCRITO)
@@ -847,7 +855,7 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
         con.commit()
         en_commit = False
         try:
-            diario_escribir("cargada", carga, base, escrito=escrito)
+            diario_escribir("cargada", carga, nombre_base, escrito=escrito)
         except OSError:
             g.escribir_traza()
         return {"estado": "cargada", "clase": CLASE_COTIZACION, "cotizacion_id": escrito["presupuestos"][0], "escrito": escrito,
@@ -2134,6 +2142,10 @@ def deshacer(cfg: dict[str, str], carga_id, confirmar: bool, base: str | None = 
             verificar_estructura(cur, gct.COLUMNAS, gct.TIPOS)
             if confirmar:
                 cur.execute(LOCK_TABLAS_COTIZACION)
+                # Las filas quedan tomadas hasta el COMMIT: nadie las edita entre la comparación y el borrado.
+                for t in gct.TABLAS_ESCRITO:
+                    cur.execute(f'SELECT 1 FROM public."{t}" WHERE {COLUMNAS_TODAS[t][0]} = ANY(%s) ORDER BY {COLUMNAS_TODAS[t][0]} FOR UPDATE',
+                                (escrito[t],))
             cid = escrito["presupuestos"][0]
             cur.execute("SELECT fk_id_operario FROM presupuestos WHERE id_presupuesto = %s", (cid,))
             fila = cur.fetchone()

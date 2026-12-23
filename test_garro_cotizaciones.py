@@ -15,7 +15,7 @@ import garro_escritor as ge
 from garro_cargas import NoCargable
 
 AHORA = datetime(2026, 12, 22, 12, 0, 0, 5)
-CFG = {"GARRO_BASE": "gestion"}
+CFG = {"GARRO_BASE": "gestion", "CARGAS": "1", "CARGAS_REAL": "1"}
 
 
 def propuesta(**cambios):
@@ -108,9 +108,9 @@ class HabilitadaEnReal(unittest.TestCase):
         habilitadas.start()
         self.addCleanup(habilitadas.stop)
 
-    def cargar(self, p, base=None, carga_id="real-1", **carga):
+    def cargar(self, p, base=None, carga_id="real-1", cfg=CFG, **carga):
         with mock.patch.object(ge, "conectar_garro", side_effect=ge.gc.NoCargable("llego", "")) as con:
-            return ge.cargar_una(CFG, {"id": carga_id, "payload": {"propuesta": p}, **carga}, False, AHORA, base), con
+            return ge.cargar_una(cfg, {"id": carga_id, "payload": {"propuesta": p}, **carga}, False, AHORA, base), con
 
     def test_la_huella_es_de_la_propuesta_entera(self):
         self.assertEqual(gct.huella_propuesta(propuesta()), gct.huella_propuesta(json.loads(json.dumps(propuesta()))))
@@ -139,6 +139,29 @@ class HabilitadaEnReal(unittest.TestCase):
         r, con = self.cargar(propuesta(), clase="compra")
         self.assertEqual(r["codigo"], "clase")
         con.assert_not_called()
+
+    def test_con_la_escritura_real_apagada_no_escribe(self):
+        for apagada in ({"CARGAS": "0"}, {"CARGAS_REAL": "0"}, {"CARGAS_REAL": ""}):
+            with self.subTest(apagada=apagada):
+                r, con = self.cargar(propuesta(), cfg={**CFG, **apagada})
+                self.assertEqual(r["codigo"], "apagada")
+                con.assert_not_called()
+        r, _ = self.cargar(propuesta(), cfg={"GARRO_BASE": "gestion"})
+        self.assertEqual(r["codigo"], "apagada")
+
+    def test_lo_escrito_en_real_se_encuentra_para_deshacerlo(self):
+        """Escribe y busca con el diario de verdad (un archivo): el nombre de la base tiene que ser el mismo."""
+        escrito = {k: v for k, v in DeshacerEnReal.ESCRITO.items() if k != "huella"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ge, "DIARIO", os.path.join(d, "diario.jsonl")), \
+                mock.patch.object(ge, "conectar_garro"), mock.patch.object(ge, "verificar_estructura", return_value={}), \
+                mock.patch.object(ge, "leer_referencias_cotizacion", return_value=ref()), mock.patch.object(ge, "huella", return_value="h"), \
+                mock.patch.object(ge, "escribir_cotizacion", return_value=dict(escrito)), mock.patch.object(ge, "verificar_cotizacion"):
+            for carga_id, base in (("real-1", None), ("copia-1", "gestion_prueba")):
+                r = ge.cargar_una(CFG, {"id": carga_id, "payload": {"propuesta": propuesta()}}, False, AHORA, base)
+                self.assertEqual(r["estado"], "cargada")
+                self.assertEqual(ge._escrito_de_la_carga(CFG, carga_id, base), {**escrito, "huella": "h"})
+            with self.assertRaises(ge.ErrorDeshacer):
+                ge._escrito_de_la_carga(CFG, "real-1", "gestion_prueba")
 
     def test_linea_de_comandos(self):
         def correr(p, *extra):
@@ -196,6 +219,20 @@ class DeshacerEnReal(unittest.TestCase):
         self.assertEqual(diario.call_args.args[2], "gestion")
         cola.assert_not_called()
         con.assert_called_once_with(CFG, solo_lectura=True, base=None)
+
+    def test_toma_las_filas_antes_de_comparar(self):
+        cur = mock.MagicMock()
+        cur.fetchone.return_value = None  # corta en «no existe», justo después de los bloqueos
+        con = mock.MagicMock()
+        con.cursor.return_value = cur
+        with mock.patch.object(ge, "diario_ultimo", return_value={"evento": "cargada", "escrito": self.ESCRITO}), \
+                mock.patch.object(ge, "verificar_estructura"), mock.patch.object(ge, "conectar_garro", return_value=con):
+            self.assertEqual(ge.deshacer(CFG, "real-5", True)["codigo"], "no_existe")
+        sqls = [c.args[0] for c in cur.execute.call_args_list]
+        self.assertEqual(sqls[0], ge.LOCK_TABLAS_COTIZACION)
+        for tabla, sql in zip(gct.TABLAS_ESCRITO, sqls[1:]):
+            self.assertTrue(f'"{tabla}"' in sql and sql.endswith("FOR UPDATE"), sql)
+        con.commit.assert_not_called()
 
     def test_lo_demas_sigue_rechazado(self):
         compra = {"clase": "compra", "comprobantes_compras": [1], "huella": "h"}
