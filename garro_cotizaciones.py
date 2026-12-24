@@ -11,7 +11,8 @@ Contrato de la propuesta (`payload.propuesta`):
     descuento), renglones [{descripcion, cantidad, precio_final (con IVA, por unidad), iva}], total (lo que se cobra, con IVA
     y descuento), requiere_revision = false, parecidas_aceptadas = [ids de cotizaciones del cliente ya revisadas] (opcional),
     prueba = true (opcional): la observación lo dice, para que nadie la facture. Una de prueba no va a la base real.
-    origen = "produccion" (opcional): la pidió una persona desde la plataforma de producción.
+    origen = "produccion" (opcional): la pidió una persona desde la plataforma de producción. Es una etiqueta, no una
+    autorización: quien autoriza es el permiso para insertar en la cola (`garro.comandos`), más CARGAS y CARGAS_REAL en la PC.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ TOPE_IMPORTE = 1e10
 MAX_DIAS = 366
 RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
 ORIGEN_PRODUCCION = "produccion"
+MARCA_PRUEBA = "PRUEBA NO FACTURAR"
 
 COLUMNAS = {
     "presupuestos": (
@@ -116,9 +118,15 @@ def habilitada_en_real(propuesta) -> bool:
 class YaCargada(NoCargable):
     """El pedido ya tiene su cotización en el programa: quien la pidió se queda con ese número."""
 
-    def __init__(self, cotizacion_id: int):
-        super().__init__("ya_cargado", f"El pedido ya está cargado en el programa (cotización {cotizacion_id}).")
-        self.cotizacion_id = cotizacion_id
+    def __init__(self, existente: dict):
+        super().__init__("ya_cargado", f"El pedido ya está cargado en el programa (cotización {existente['id']}).")
+        self.cotizacion_id = existente["id"]
+        self.del_cliente = bool(existente.get("del_cliente"))
+        self.prueba = es_de_prueba(existente)
+
+
+def es_de_prueba(existente: dict) -> bool:
+    return MARCA_PRUEBA in str(existente.get("obs") or "").upper()
 
 
 def total_de(items: list[dict], descuento: float) -> float:
@@ -216,16 +224,16 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
     aceptadas = p.get("parecidas_aceptadas") or []
     if not isinstance(aceptadas, list) or any(_entero(x) is None for x in aceptadas):
         raise NoCargable("parecidas_aceptadas", "parecidas_aceptadas tiene que ser una lista de números de cotización.")
-    for e in ref.existentes:
-        if re.search(rf"(?<![\w-]){re.escape(pedido)}(?!\d)", str(e.get("obs") or "")):
-            raise YaCargada(e["id"])
+    mismas = [e for e in ref.existentes if re.search(rf"(?<![\w-]){re.escape(pedido)}(?!\d)", str(e.get("obs") or ""))]
+    if mismas:  # si hay más de una, la que vale: del cliente y que no sea de prueba
+        raise YaCargada(min(mismas, key=lambda e: (not e.get("del_cliente"), es_de_prueba(e), e["id"])))
     for e in ref.existentes:
         if e.get("del_cliente") and e.get("fecha") == fecha and e["id"] not in [_entero(x) for x in aceptadas]:
             raise NoCargable("posible_duplicado", f"El cliente ya tiene una cotización con esa fecha (cotización {e['id']}).")
 
     cotizacion = {
         "fec_presupuesto": fecha,
-        "obs_presupuesto": _con_largo(f"{'PRUEBA NO FACTURAR - ' if prueba else ''}PEDIDO {pedido}", "presupuestos.obs_presupuesto",
+        "obs_presupuesto": _con_largo(f"{MARCA_PRUEBA + ' - ' if prueba else ''}PEDIDO {pedido}", "presupuestos.obs_presupuesto",
                                       ref.largos, "pedido", "La observación"),
         "fec_vig_presupuesto": vigencia,
         "fk_id_operario": ref.operario_id,

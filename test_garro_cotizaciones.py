@@ -99,6 +99,15 @@ class Planificador(unittest.TestCase):
         self.rechaza("ya_cargado", propuesta(parecidas_aceptadas=[77]), existentes=[mismo])
         gct.planificar(propuesta(), ref(existentes=[{**mismo, "obs": "PEDIDO PED-2026-00012", "fecha": None}]), AHORA)
 
+    def test_si_hay_varias_del_pedido_vale_la_del_cliente_que_no_es_de_prueba(self):
+        de_prueba = {"id": 70, "obs": "PRUEBA NO FACTURAR - PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True}
+        ajena = {**de_prueba, "id": 71, "obs": "PEDIDO PED-2026-0001", "del_cliente": False}
+        buena = {**ajena, "id": 72, "del_cliente": True}
+        for existentes, esperado in (([de_prueba, ajena, buena], (72, True, False)), ([de_prueba], (70, True, True)), ([ajena], (71, False, False))):
+            with self.subTest(esperado=esperado), self.assertRaises(gct.YaCargada) as c:
+                gct.planificar(propuesta(), ref(existentes=existentes), AHORA)
+            self.assertEqual((c.exception.cotizacion_id, c.exception.del_cliente, c.exception.prueba), esperado)
+
 
 class SoloCopia(unittest.TestCase):
     def test_nunca_escribe_en_la_base_real(self):
@@ -155,14 +164,16 @@ class PedidaPorProduccion(unittest.TestCase):
         self.assertEqual(r["codigo"], "clase")
         con.assert_not_called()
 
-    def test_si_ya_estaba_devuelve_su_numero_y_no_escribe(self):
+    def test_si_ya_estaba_devuelve_su_numero_y_su_total_y_no_escribe(self):
         con = mock.MagicMock()
+        con.cursor.return_value.fetchone.return_value = (1234.5,)
         ya = ref(existentes=[{"id": 77, "obs": "PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True}])
         with mock.patch.object(ge, "conectar_garro", return_value=con), mock.patch.object(ge, "verificar_estructura"), \
                 mock.patch.object(ge, "leer_referencias_cotizacion", return_value=ya), mock.patch.object(ge, "diario_escribir") as diario, \
                 mock.patch.object(ge, "escribir_cotizacion") as escribir:
             r = ge.cargar_una(CFG, {"id": "real-1", "payload": {"propuesta": REAL}}, False, AHORA)
         self.assertEqual((r["estado"], r["codigo"], r["cotizacion_id"]), ("rechazada", "ya_cargado", 77))
+        self.assertEqual((r["cotizacion_total"], r["del_cliente"], r["prueba"]), (1234.5, True, False))
         escribir.assert_not_called()
         diario.assert_not_called()
         con.commit.assert_not_called()

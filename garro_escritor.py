@@ -774,6 +774,23 @@ def escribir_cotizacion(cur, plan: gct.Plan) -> dict:
     return escrito
 
 
+def _total_cotizacion(con, cotizacion_id: int) -> float | None:
+    """Lo que se cobra hoy por esa cotización (IVA y descuentos incluidos), para que quien la pidió la compare con la suya."""
+    try:
+        cur = con.cursor()
+        cur.execute("""SELECT round((sum(i.can_item_presupuesto * i.imp_neto_item_presupuesto
+                                * (1 + coalesce(i.porc_iva_item_presupuesto, 0) / 100)
+                                * (1 + coalesce(i.porc_desc_item_presupuesto, 0) / 100))
+                              * (1 + coalesce(max(p.porc_desc_presupuesto), 0) / 100))::numeric, 2)
+                       FROM presupuestos p JOIN items_presupuesto i ON i.fk_id_presupuesto = p.id_presupuesto
+                       WHERE p.id_presupuesto = %s""", (cotizacion_id,))
+        fila = cur.fetchone()
+        return float(fila[0]) if fila and fila[0] is not None else None
+    except Exception:
+        g.escribir_traza()
+        return None
+
+
 def _ids_hijos_cotizacion(cur, cotizacion_id: int) -> dict[str, list[int]]:
     """Lo que HOY cuelga de la cotización, con las mismas claves que `escrito` (listas ordenadas)."""
     def filas(sql: str, param) -> list[tuple]:
@@ -864,8 +881,10 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
             resultado["aviso"] = "Quedó escrita, pero no se pudo anotar en el diario local: --deshacer no la va a encontrar."
         return resultado
     except gct.YaCargada as e:
+        total = _total_cotizacion(con, e.cotizacion_id)
         _rollback(con)
-        return {"estado": "rechazada", "codigo": e.codigo, "cotizacion_id": e.cotizacion_id, "motivo": e.mensaje}
+        return {"estado": "rechazada", "codigo": e.codigo, "cotizacion_id": e.cotizacion_id, "cotizacion_total": total,
+                "del_cliente": e.del_cliente, "prueba": e.prueba, "motivo": e.mensaje}
     except gc.NoCargable as e:
         _rollback(con)
         return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje}
