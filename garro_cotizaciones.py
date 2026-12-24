@@ -10,6 +10,8 @@ Contrato de la propuesta (`payload.propuesta`):
     clase = "cotizacion", cliente_id, pedido ("PED-2026-0001"), fecha y vigencia (AAAA-MM-DD), descuento_pct (7 = 7 % de
     descuento), renglones [{descripcion, cantidad, precio_final (con IVA, por unidad), iva}], total (lo que se cobra, con IVA
     y descuento), requiere_revision = false, parecidas_aceptadas = [ids de cotizaciones del cliente ya revisadas] (opcional),
+    parecidas_totales = {"id": total} (obligatorio para cada aceptada si origen = "produccion"): el total con el que se la
+    revisó; si en el programa ya es otro, no cuenta como revisada (alguien pudo sumarle este pedido a mano).
     prueba = true (opcional): la observación lo dice, para que nadie la facture. Una de prueba no va a la base real.
     origen = "produccion" (opcional): la pidió una persona desde la plataforma de producción. Es una etiqueta, no una
     autorización: quien autoriza es el permiso para insertar en la cola (`garro.comandos`), más CARGAS y CARGAS_REAL en la PC.
@@ -34,6 +36,7 @@ MAX_DIAS = 366
 RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
 ORIGEN_PRODUCCION = "produccion"
 MARCA_PRUEBA = "PRUEBA NO FACTURAR"
+MARGEN_TOTAL = 20.0  # el programa redondea al guardar una cotización
 
 COLUMNAS = {
     "presupuestos": (
@@ -123,6 +126,7 @@ class YaCargada(NoCargable):
         self.cotizacion_id = existente["id"]
         self.del_cliente = bool(existente.get("del_cliente"))
         self.prueba = es_de_prueba(existente)
+        self.total = existente.get("total")
 
 
 def es_de_prueba(existente: dict) -> bool:
@@ -227,8 +231,20 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
     mismas = [e for e in ref.existentes if re.search(rf"(?<![\w-]){re.escape(pedido)}(?!\d)", str(e.get("obs") or ""))]
     if mismas:  # si hay más de una, la que vale: del cliente y que no sea de prueba
         raise YaCargada(min(mismas, key=lambda e: (not e.get("del_cliente"), es_de_prueba(e), e["id"])))
+    totales = p.get("parecidas_totales") or {}
+    if not isinstance(totales, dict):
+        raise NoCargable("parecidas_aceptadas", "parecidas_totales tiene que ser un objeto {número: total}.")
+
+    def revisada(e: dict) -> bool:
+        if e["id"] not in [_entero(x) for x in aceptadas]:
+            return False
+        if p.get("origen") != ORIGEN_PRODUCCION and str(e["id"]) not in totales:
+            return True
+        esperado, actual = _numero(totales.get(str(e["id"]))), e.get("total")
+        return esperado is not None and actual is not None and abs(actual - esperado) <= MARGEN_TOTAL
+
     for e in ref.existentes:
-        if e.get("del_cliente") and e.get("fecha") == fecha and e["id"] not in [_entero(x) for x in aceptadas]:
+        if e.get("del_cliente") and e.get("fecha") == fecha and not revisada(e):
             raise NoCargable("posible_duplicado", f"El cliente ya tiene una cotización con esa fecha (cotización {e['id']}).")
 
     cotizacion = {

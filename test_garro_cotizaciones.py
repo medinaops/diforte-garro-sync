@@ -99,6 +99,16 @@ class Planificador(unittest.TestCase):
         self.rechaza("ya_cargado", propuesta(parecidas_aceptadas=[77]), existentes=[mismo])
         gct.planificar(propuesta(), ref(existentes=[{**mismo, "obs": "PEDIDO PED-2026-00012", "fecha": None}]), AHORA)
 
+    def test_una_aceptada_a_la_que_le_cambiaron_el_total_ya_no_cuenta(self):
+        otra = {"id": 77, "obs": "PEDIDO PED-2026-0009", "fecha": date(2026, 12, 28), "estado": "PENDIENTE", "del_cliente": True, "total": 1000.0}
+        prod = {"origen": "produccion", "parecidas_aceptadas": [77]}
+        gct.planificar(propuesta(**prod, parecidas_totales={"77": 1000.4}), ref(existentes=[otra]), AHORA)
+        for totales in ({"77": 900}, {}, None, {"77": None}, {"78": 1000}):
+            with self.subTest(totales=totales):
+                self.rechaza("posible_duplicado", propuesta(**prod, parecidas_totales=totales), existentes=[otra])
+        self.rechaza("posible_duplicado", propuesta(**prod, parecidas_totales={"77": 1000}), existentes=[{**otra, "total": None}])
+        self.rechaza("parecidas_aceptadas", propuesta(**prod, parecidas_totales=[1000]), existentes=[otra])
+
     def test_si_hay_varias_del_pedido_vale_la_del_cliente_que_no_es_de_prueba(self):
         de_prueba = {"id": 70, "obs": "PRUEBA NO FACTURAR - PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True}
         ajena = {**de_prueba, "id": 71, "obs": "PEDIDO PED-2026-0001", "del_cliente": False}
@@ -166,8 +176,7 @@ class PedidaPorProduccion(unittest.TestCase):
 
     def test_si_ya_estaba_devuelve_su_numero_y_su_total_y_no_escribe(self):
         con = mock.MagicMock()
-        con.cursor.return_value.fetchone.return_value = (1234.5,)
-        ya = ref(existentes=[{"id": 77, "obs": "PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True}])
+        ya = ref(existentes=[{"id": 77, "obs": "PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True, "total": 1234.5}])
         with mock.patch.object(ge, "conectar_garro", return_value=con), mock.patch.object(ge, "verificar_estructura"), \
                 mock.patch.object(ge, "leer_referencias_cotizacion", return_value=ya), mock.patch.object(ge, "diario_escribir") as diario, \
                 mock.patch.object(ge, "escribir_cotizacion") as escribir:

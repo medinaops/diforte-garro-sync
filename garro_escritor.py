@@ -733,16 +733,23 @@ def leer_referencias_cotizacion(cur, propuesta, cfg: dict[str, str], largos: dic
         cur.execute("SELECT id_cliente, raz_soc_cliente, es_activo FROM clientes WHERE id_cliente = %s", (cliente_id,))
         fila = cur.fetchone()
         cliente = {"id": fila[0], "razon_social": fila[1], "activo": fila[2]} if fila else None
-        # Las del cliente y las que nombran al pedido en la observación, sean de quien sean.
+        # Las del cliente y las que nombran al pedido en la observación, sean de quien sean, con lo que se cobra hoy por cada
+        # una (IVA y descuentos incluidos).
         cur.execute("""SELECT p.id_presupuesto, p.obs_presupuesto, p.fec_presupuesto, p.estado_presupuesto,
                               EXISTS (SELECT 1 FROM presupuestos_x_clientes x
-                                      WHERE x.fk_id_presupuesto = p.id_presupuesto AND x.fk_id_cliente = %s)
+                                      WHERE x.fk_id_presupuesto = p.id_presupuesto AND x.fk_id_cliente = %s),
+                              (SELECT round((sum(i.can_item_presupuesto * i.imp_neto_item_presupuesto
+                                                 * (1 + coalesce(i.porc_iva_item_presupuesto, 0) / 100)
+                                                 * (1 + coalesce(i.porc_desc_item_presupuesto, 0) / 100))
+                                             * (1 + coalesce(p.porc_desc_presupuesto, 0) / 100))::numeric, 2)
+                               FROM items_presupuesto i WHERE i.fk_id_presupuesto = p.id_presupuesto)
                        FROM presupuestos p
                        WHERE strpos(coalesce(p.obs_presupuesto, ''), %s) > 0
                           OR EXISTS (SELECT 1 FROM presupuestos_x_clientes x
                                      WHERE x.fk_id_presupuesto = p.id_presupuesto AND x.fk_id_cliente = %s)
                        ORDER BY p.id_presupuesto""", (cliente_id, str(p.get("pedido") or "PED-"), cliente_id))
-        existentes = [{"id": r[0], "obs": r[1], "fecha": r[2], "estado": r[3], "del_cliente": r[4]} for r in cur.fetchall()]
+        existentes = [{"id": r[0], "obs": r[1], "fecha": r[2], "estado": r[3], "del_cliente": r[4],
+                       "total": None if r[5] is None else float(r[5])} for r in cur.fetchall()]
     cur.execute("SELECT id_operario FROM operarios WHERE nombre_usuario = %s AND habilitado",
                 (cfg.get("CARGAS_OPERARIO", OPERARIO_POR_DEFECTO),))
     filas = cur.fetchall()
@@ -772,23 +779,6 @@ def escribir_cotizacion(cur, plan: gct.Plan) -> dict:
                       fk_id_item_presupuesto=id_item))
     escrito["clase"] = CLASE_COTIZACION
     return escrito
-
-
-def _total_cotizacion(con, cotizacion_id: int) -> float | None:
-    """Lo que se cobra hoy por esa cotización (IVA y descuentos incluidos), para que quien la pidió la compare con la suya."""
-    try:
-        cur = con.cursor()
-        cur.execute("""SELECT round((sum(i.can_item_presupuesto * i.imp_neto_item_presupuesto
-                                * (1 + coalesce(i.porc_iva_item_presupuesto, 0) / 100)
-                                * (1 + coalesce(i.porc_desc_item_presupuesto, 0) / 100))
-                              * (1 + coalesce(max(p.porc_desc_presupuesto), 0) / 100))::numeric, 2)
-                       FROM presupuestos p JOIN items_presupuesto i ON i.fk_id_presupuesto = p.id_presupuesto
-                       WHERE p.id_presupuesto = %s""", (cotizacion_id,))
-        fila = cur.fetchone()
-        return float(fila[0]) if fila and fila[0] is not None else None
-    except Exception:
-        g.escribir_traza()
-        return None
 
 
 def _ids_hijos_cotizacion(cur, cotizacion_id: int) -> dict[str, list[int]]:
@@ -881,9 +871,8 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
             resultado["aviso"] = "Quedó escrita, pero no se pudo anotar en el diario local: --deshacer no la va a encontrar."
         return resultado
     except gct.YaCargada as e:
-        total = _total_cotizacion(con, e.cotizacion_id)
         _rollback(con)
-        return {"estado": "rechazada", "codigo": e.codigo, "cotizacion_id": e.cotizacion_id, "cotizacion_total": total,
+        return {"estado": "rechazada", "codigo": e.codigo, "cotizacion_id": e.cotizacion_id, "cotizacion_total": e.total,
                 "del_cliente": e.del_cliente, "prueba": e.prueba, "motivo": e.mensaje}
     except gc.NoCargable as e:
         _rollback(con)
