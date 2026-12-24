@@ -9,7 +9,7 @@ de fondos en efectivo o por transferencia) y `garro_pagos.py` (órdenes de pago 
   - Antes de escribir se verifica que la estructura de las tablas sea exactamente la de la receta y que no haya
     triggers ni reglas. Lo que no está confirmado, no se escribe.
   - La base real solo se escribe por la cola de Supabase (`--pasada`); a mano solo contra una copia de la base, salvo una
-    cotización de `garro_cotizaciones.HABILITADAS_EN_REAL`.
+    cotización pedida por producción (`garro_cotizaciones.habilitada_en_real`).
 
 Uso:
     python garro_escritor.py --pasada                         # lo que hace la tarea de cada 5 minutos
@@ -63,7 +63,7 @@ CLASES_DE_LA_COLA = (CLASE_COMPRA, CLASE_MOVIMIENTO, CLASE_PAGO)
 CLASES_SIN_PAGO = (CLASE_COMPRA, CLASE_MOVIMIENTO)
 COLUMNAS_TODAS = {**gc.COLUMNAS, **gm.COLUMNAS, **gp.COLUMNAS, **gct.COLUMNAS}
 # Las cotizaciones NO son una clase de la cola: se simulan, se escriben en una copia de prueba (--archivo --base) o, solo
-# las de `gct.HABILITADAS_EN_REAL`, en la base real (--archivo --escribir sin --base).
+# las que pide producción (`gct.habilitada_en_real`), en la base real (--archivo --escribir sin --base).
 CLASE_COTIZACION = gct.CLASE
 LOCK_TABLAS_COTIZACION = "LOCK TABLE presupuestos IN SHARE ROW EXCLUSIVE MODE"
 # Id en el diario de una cotización escrita en la base real: no tiene número de cola.
@@ -827,8 +827,8 @@ def verificar_cotizacion(cur, plan: gct.Plan, escrito: dict) -> None:
 
 
 def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco: bool, ahora: datetime, base: str | None) -> dict:
-    """Simula una cotización (en cualquier base, solo lectura) o la escribe: en una copia de prueba o, si es una de las
-    habilitadas y vino por --archivo (id `real-...`), en la base real."""
+    """Simula una cotización (en cualquier base, solo lectura) o la escribe: en una copia de prueba o, si la pidió
+    producción y vino por --archivo (id `real-...`), en la base real."""
     if not en_seco and _es_base_real(cfg, base) and not (
             base is None and _es_carga_real(carga.get("id")) and gct.habilitada_en_real(propuesta)):
         return {"estado": "rechazada", "codigo": "solo_copia",
@@ -863,6 +863,9 @@ def cargar_cotizacion(cfg: dict[str, str], carga: dict, propuesta: dict, en_seco
             g.escribir_traza()
             resultado["aviso"] = "Quedó escrita, pero no se pudo anotar en el diario local: --deshacer no la va a encontrar."
         return resultado
+    except gct.YaCargada as e:
+        _rollback(con)
+        return {"estado": "rechazada", "codigo": e.codigo, "cotizacion_id": e.cotizacion_id, "motivo": e.mensaje}
     except gc.NoCargable as e:
         _rollback(con)
         return {"estado": "rechazada", "codigo": e.codigo, "motivo": e.mensaje}

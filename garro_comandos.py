@@ -8,7 +8,7 @@ Reglas que no se negocian:
     argumentos para un script del propio paquete. Nunca se arma un texto para un shell.
   - No se escribe en la base real de Garro. Lo que escribe (`escritor_archivo` con escribir, `deshacer`,
     `copia_crear`, `copia_borrar`) solo acepta el nombre de una copia de prueba, distinta de GARRO_BASE. Única excepción:
-    las cotizaciones de `garro_cotizaciones.HABILITADAS_EN_REAL` (la propuesta exacta) y deshacer una de ellas (`real-...`).
+    las cotizaciones que pide producción (`garro_cotizaciones.habilitada_en_real`) y deshacer una de ellas (`real-...`).
   - Antes de subir cualquier salida se reemplaza por *** cada valor secreto de la configuración.
   - Un comando que falla resuelve `error` con su salida; no toca la copia de datos ni las cargas.
   - Lo tomado nunca se vuelve a correr (si el proceso muere, el servidor lo pasa a `sin_respuesta` a los 60 min).
@@ -168,7 +168,7 @@ def _validar(tipo, args, cfg: dict[str, str]) -> dict:
         escribir = _booleano(a, "escribir")
         base = validar_base(a["base"], cfg) if "base" in a else None
         if escribir and base is None and not gct.habilitada_en_real(a["payload"].get("propuesta")):
-            raise ErrorComando("escribir=true sin la base de una copia: solo una cotización habilitada se escribe en la base real")
+            raise ErrorComando("escribir=true sin la base de una copia: solo una cotización pedida por producción se escribe en la base real")
         return {"payload": a["payload"], "escribir": escribir, "base": base}
     if tipo == "comparar":
         a = _solo(args, ("base", "humano", "bot", "otro_tipo", "clase"), ("base", "humano", "bot"))

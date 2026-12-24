@@ -27,6 +27,9 @@ def propuesta(**cambios):
     return p
 
 
+REAL = propuesta(origen="produccion")
+
+
 def ref(**cambios):
     d = {"cliente": {"id": 5, "razon_social": "CLIENTE INVENTADO SA", "activo": True}, "operario_id": 9,
          "existentes": [], "largos": {"conceptos_presupuestos.des_concepto_presupuesto": 100}}
@@ -117,53 +120,60 @@ class SoloCopia(unittest.TestCase):
         self.assertIn("comparar_cotizaciones.py", gcom.armar("comparar", a, python="p", aqui="/x", config="c")[0][1])
 
 
-class HabilitadaEnReal(unittest.TestCase):
-    """Solo la propuesta exacta que autorizó una persona llega a la base real; todo lo demás sigue rechazado."""
-
-    def setUp(self):
-        habilitadas = mock.patch.object(gct, "HABILITADAS_EN_REAL", frozenset({gct.huella_propuesta(propuesta())}))
-        habilitadas.start()
-        self.addCleanup(habilitadas.stop)
+class PedidaPorProduccion(unittest.TestCase):
+    """A la base real solo llega lo que pide producción por --archivo; todo lo demás sigue rechazado."""
 
     def cargar(self, p, base=None, carga_id="real-1", cfg=CFG, **carga):
         with mock.patch.object(ge, "conectar_garro", side_effect=ge.gc.NoCargable("llego", "")) as con:
             return ge.cargar_una(cfg, {"id": carga_id, "payload": {"propuesta": p}, **carga}, False, AHORA, base), con
 
-    def test_la_huella_es_de_la_propuesta_entera(self):
-        self.assertEqual(gct.huella_propuesta(propuesta()), gct.huella_propuesta(json.loads(json.dumps(propuesta()))))
-        self.assertEqual(gct.huella_propuesta(dict(reversed(list(propuesta().items())))), gct.huella_propuesta(propuesta()))
-        for vacia in (None, [], "x", {}):
-            self.assertFalse(gct.habilitada_en_real(vacia))
-
-    def test_solo_la_exacta_llega_a_la_base_real(self):
-        r, con = self.cargar(propuesta())
+    def test_llega_a_la_base_real(self):
+        r, con = self.cargar(REAL)
         self.assertEqual(r["codigo"], "llego")
         con.assert_called_once_with(CFG, solo_lectura=False, base=None)
-        renglones = propuesta()["renglones"]
-        for cambio in ({"total": 225.07}, {"pedido": "PED-2026-0002"}, {"cliente_id": 6}, {"fecha": "2026-12-29"}, {"extra": 1},
-                       {"parecidas_aceptadas": [1]}, {"renglones": [{**renglones[0], "descripcion": "OTRO"}, renglones[1]]}):
-            with self.subTest(cambio=cambio):
-                r, con = self.cargar(propuesta(**cambio))
-                self.assertEqual(r["codigo"], "solo_copia")
-                con.assert_not_called()
+        gcom.validar("escritor_archivo", {"payload": {"propuesta": REAL}, "escribir": True}, CFG)
+
+    def test_sin_ese_origen_o_de_prueba_no(self):
+        for p in (None, [], "x", {}, propuesta(), propuesta(origen="otro"), propuesta(origen=True), {**REAL, "prueba": True}, {**REAL, "prueba": "no"},
+                  {**REAL, "prueba": None}, {**REAL, "clase": "compra"}):
+            with self.subTest(p=p):
+                self.assertFalse(gct.habilitada_en_real(p))
+                with self.assertRaises(gcom.ErrorComando):
+                    gcom.validar("escritor_archivo", {"payload": {"propuesta": p}, "escribir": True}, CFG)
+        for p in (propuesta(), {**REAL, "prueba": True}):
+            r, con = self.cargar(p)
+            self.assertEqual(r["codigo"], "solo_copia")
+            con.assert_not_called()
 
     def test_ni_por_la_cola_ni_nombrando_la_base(self):
         for args in ({"carga_id": 7}, {"carga_id": "copia-1"}, {"carga_id": "real-x"}, {"base": "gestion"}):
             with self.subTest(args=args):
-                r, con = self.cargar(propuesta(), **args)
+                r, con = self.cargar(REAL, **args)
                 self.assertEqual(r["codigo"], "solo_copia")
                 con.assert_not_called()
-        r, con = self.cargar(propuesta(), clase="compra")
+        r, con = self.cargar(REAL, clase="compra")
         self.assertEqual(r["codigo"], "clase")
         con.assert_not_called()
+
+    def test_si_ya_estaba_devuelve_su_numero_y_no_escribe(self):
+        con = mock.MagicMock()
+        ya = ref(existentes=[{"id": 77, "obs": "PEDIDO PED-2026-0001", "fecha": None, "estado": "PENDIENTE", "del_cliente": True}])
+        with mock.patch.object(ge, "conectar_garro", return_value=con), mock.patch.object(ge, "verificar_estructura"), \
+                mock.patch.object(ge, "leer_referencias_cotizacion", return_value=ya), mock.patch.object(ge, "diario_escribir") as diario, \
+                mock.patch.object(ge, "escribir_cotizacion") as escribir:
+            r = ge.cargar_una(CFG, {"id": "real-1", "payload": {"propuesta": REAL}}, False, AHORA)
+        self.assertEqual((r["estado"], r["codigo"], r["cotizacion_id"]), ("rechazada", "ya_cargado", 77))
+        escribir.assert_not_called()
+        diario.assert_not_called()
+        con.commit.assert_not_called()
 
     def test_con_la_escritura_real_apagada_no_escribe(self):
         for apagada in ({"CARGAS": "0"}, {"CARGAS_REAL": "0"}, {"CARGAS_REAL": ""}):
             with self.subTest(apagada=apagada):
-                r, con = self.cargar(propuesta(), cfg={**CFG, **apagada})
+                r, con = self.cargar(REAL, cfg={**CFG, **apagada})
                 self.assertEqual(r["codigo"], "apagada")
                 con.assert_not_called()
-        r, _ = self.cargar(propuesta(), cfg={"GARRO_BASE": "gestion"})
+        r, _ = self.cargar(REAL, cfg={"GARRO_BASE": "gestion"})
         self.assertEqual(r["codigo"], "apagada")
 
     def test_lo_escrito_en_real_se_encuentra_para_deshacerlo(self):
@@ -174,7 +184,7 @@ class HabilitadaEnReal(unittest.TestCase):
                 mock.patch.object(ge, "leer_referencias_cotizacion", return_value=ref()), mock.patch.object(ge, "huella", return_value="h"), \
                 mock.patch.object(ge, "escribir_cotizacion", return_value=dict(escrito)), mock.patch.object(ge, "verificar_cotizacion"):
             for carga_id, base in (("real-1", None), ("copia-1", "gestion_prueba")):
-                r = ge.cargar_una(CFG, {"id": carga_id, "payload": {"propuesta": propuesta()}}, False, AHORA, base)
+                r = ge.cargar_una(CFG, {"id": carga_id, "payload": {"propuesta": REAL}}, False, AHORA, base)
                 self.assertEqual(r["estado"], "cargada")
                 self.assertEqual(ge._escrito_de_la_carga(CFG, carga_id, base), {**escrito, "huella": "h"})
             with self.assertRaises(ge.ErrorDeshacer):
@@ -189,25 +199,25 @@ class HabilitadaEnReal(unittest.TestCase):
                 with open(ruta, "w", encoding="utf-8") as f:
                     json.dump({"payload": {"propuesta": p}}, f)
                 return ge.main(["--archivo", ruta, *extra]), carga
-        codigo, carga = correr(propuesta(), "--escribir")
+        codigo, carga = correr(REAL, "--escribir")
         self.assertEqual(codigo, 0)
         self.assertRegex(carga.call_args.args[1]["id"], r"^real-[0-9]+$")
         self.assertFalse(carga.call_args.kwargs["en_seco"])
-        for p, extra in ((propuesta(total=1), ["--escribir"]), (propuesta(), ["--escribir", "--base", "gestion"]),
+        for p, extra in ((propuesta(), ["--escribir"]), ({**REAL, "prueba": True}, ["--escribir"]), (REAL, ["--escribir", "--base", "gestion"]),
                          ({"clase": "compra"}, ["--escribir"])):
             codigo, carga = correr(p, *extra)
             self.assertEqual(codigo, 2)
             carga.assert_not_called()
         for extra in ([], ["--escribir", "--base", "gestion_prueba"]):  # simular y la copia siguen igual
-            codigo, carga = correr(propuesta(), *extra)
+            codigo, carga = correr(REAL, *extra)
             self.assertRegex(carga.call_args.args[1]["id"], r"^copia-[0-9]+$")
 
     def test_comando_remoto(self):
-        a = gcom.validar("escritor_archivo", {"payload": {"propuesta": propuesta()}, "escribir": True}, CFG)
+        a = gcom.validar("escritor_archivo", {"payload": {"propuesta": REAL}, "escribir": True}, CFG)
         argv = gcom.armar("escritor_archivo", a, python="p", aqui="/x", config="c", archivo="f")[0]
         self.assertIn("--escribir", argv)
         self.assertNotIn("--base", argv)
-        for payload in ({"propuesta": propuesta(total=1)}, {}, {"propuesta": None}):
+        for payload in ({"propuesta": propuesta()}, {}, {"propuesta": None}):
             with self.assertRaises(gcom.ErrorComando):
                 gcom.validar("escritor_archivo", {"payload": payload, "escribir": True}, CFG)
         argv = gcom.armar("deshacer", gcom.validar("deshacer", {"carga_id": "real-5"}, CFG), python="p", aqui="/x", config="c")[0]

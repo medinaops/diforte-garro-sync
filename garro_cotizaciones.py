@@ -3,20 +3,19 @@
 Decide QUÉ filas habría que escribir para una cotización a un cliente, igual que las escribe el programa cuando una
 persona la carga a mano con renglones de concepto (texto libre). Puro: no abre conexiones ni escribe nada.
 
-SOLO PARA COPIAS DE PRUEBA, salvo las propuestas de `HABILITADAS_EN_REAL`: `garro_escritor.py` no escribe ninguna otra
-cotización en la base real (y ninguna por la cola).
+En la base real, `garro_escritor.py` escribe solo las que pide producción (`origen = "produccion"`, ver `habilitada_en_real`):
+una persona la confirma ahí y el servidor de la nube la controla antes de encolarla. Las demás, solo en una copia de prueba.
 
 Contrato de la propuesta (`payload.propuesta`):
     clase = "cotizacion", cliente_id, pedido ("PED-2026-0001"), fecha y vigencia (AAAA-MM-DD), descuento_pct (7 = 7 % de
     descuento), renglones [{descripcion, cantidad, precio_final (con IVA, por unidad), iva}], total (lo que se cobra, con IVA
     y descuento), requiere_revision = false, parecidas_aceptadas = [ids de cotizaciones del cliente ya revisadas] (opcional),
-    prueba = true (opcional): la observación lo dice, para que nadie la facture.
+    prueba = true (opcional): la observación lo dice, para que nadie la facture. Una de prueba no va a la base real.
+    origen = "produccion" (opcional): la pidió una persona desde la plataforma de producción.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -32,11 +31,7 @@ MAX_RENGLONES = 25  # el tope del programa («Items del comprobante: 2 de 25»);
 TOPE_IMPORTE = 1e10
 MAX_DIAS = 366
 RE_PEDIDO = re.compile(r"PED-\d{4}-\d{1,8}")
-# Las únicas propuestas que se pueden escribir en la base real, cada una autorizada por una persona. Es la huella de la
-# propuesta ENTERA (`huella_propuesta`): si cambia un texto, un precio o la fecha, deja de estar habilitada.
-HABILITADAS_EN_REAL = frozenset({
-    "f4e7394134198bb307d084dfcd4d8c8a3c8a9baaeae8187ea53d50f12e3a801b",  # 23/12/2026: prueba con muchos renglones, sillón completo
-})
+ORIGEN_PRODUCCION = "produccion"
 
 COLUMNAS = {
     "presupuestos": (
@@ -112,12 +107,18 @@ class Plan:
         }
 
 
-def huella_propuesta(propuesta: dict) -> str:
-    return hashlib.sha256(json.dumps(propuesta, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
 def habilitada_en_real(propuesta) -> bool:
-    return isinstance(propuesta, dict) and huella_propuesta(propuesta) in HABILITADAS_EN_REAL
+    """Las que pide producción. Las de prueba, nunca: se cargan en una copia."""
+    return isinstance(propuesta, dict) and propuesta.get("clase") == CLASE and propuesta.get("origen") == ORIGEN_PRODUCCION \
+        and propuesta.get("prueba", False) is False
+
+
+class YaCargada(NoCargable):
+    """El pedido ya tiene su cotización en el programa: quien la pidió se queda con ese número."""
+
+    def __init__(self, cotizacion_id: int):
+        super().__init__("ya_cargado", f"El pedido ya está cargado en el programa (cotización {cotizacion_id}).")
+        self.cotizacion_id = cotizacion_id
 
 
 def total_de(items: list[dict], descuento: float) -> float:
@@ -217,7 +218,7 @@ def planificar(propuesta: dict, ref: Referencias, ahora: datetime) -> Plan:
         raise NoCargable("parecidas_aceptadas", "parecidas_aceptadas tiene que ser una lista de números de cotización.")
     for e in ref.existentes:
         if re.search(rf"(?<![\w-]){re.escape(pedido)}(?!\d)", str(e.get("obs") or "")):
-            raise NoCargable("ya_cargado", f"El pedido ya está cargado en el programa (cotización {e['id']}).")
+            raise YaCargada(e["id"])
     for e in ref.existentes:
         if e.get("del_cliente") and e.get("fecha") == fecha and e["id"] not in [_entero(x) for x in aceptadas]:
             raise NoCargable("posible_duplicado", f"El cliente ya tiene una cotización con esa fecha (cotización {e['id']}).")

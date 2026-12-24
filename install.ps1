@@ -45,7 +45,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 # ---------------------------------------------------------------- constantes
-$Version         = "v1.14.2"
+$Version         = "v1.15.0"
 $Repo            = "medinaops/diforte-garro-sync"
 # Version de lo que define las tareas programadas (seccion "Tareas programadas" de este script: nombres, horarios, repeticion,
 # limite de tiempo, MultipleInstances, tipo de sesion). SUBIRLA cada vez que esa seccion cambie: una actualizacion remota
@@ -68,15 +68,15 @@ $HashesPaquete = @{
     "comparar_pagos.py" = "2380f4efadb4bb4ee279303cbf6d548325e2bd05b2e882f53983b1be63e2fea1"
     "garro_actualizar.py" = "aafe70dc24f419395f9bbecab999893335ef760ecd2018dd3745018fa6352ea9"
     "garro_cargas.py" = "ad4789d5285eaf7590c14ae2361f795a062e18902f9c930e3b7948a8a05d48cf"
-    "garro_comandos.py" = "652c9fe9566c79585430cb27f63c1c4651dc2c59e772d700ba6a391edd2cd0ba"
+    "garro_comandos.py" = "46c7ecd9c8af7b350e765a519cf035f12188bf80ba9136ba42895a1998200dd8"
     "garro_copia.py" = "af865884867187d7a997fdb618336b9bf9b0f83f83a2079fe5bf6da9920b991c"
-    "garro_cotizaciones.py" = "741cff627f1aa6f32fb728d5ff146356d18095c72499d330f88e74ae36942b12"
-    "garro_escritor.py" = "f63ac94e9530756463f3070c8ddbccd1b39e5ffccd86a980be30825238c9a8c9"
+    "garro_cotizaciones.py" = "c47744ec16d3a0771e4863b473aa126afa80ee810dcb404981f337c8f1c8becf"
+    "garro_escritor.py" = "61797d248c5ef0fa364861aba5b3692856d9da28fb026e813ef30b16fb8166a0"
     "garro_indices.py" = "d5f2f1451dde8099cb21a006b95dfa5af41e79e376bb4972cbc4203f9460e51b"
     "garro_movimientos.py" = "55a202fef5a0d24d5a84c0dea3aa15ab6ab5cebb52f5281c75ad18316e21ff9d"
     "garro_pagos.py" = "6e8dd9fd6958174e5e7b828013f49bc93bbeb214a0eede2298ad9043687c1474"
     "garro_recuperar.py" = "daf51e14803bf670b23a41a5cc6b1a6b1206b06c728d8665c292a8c1b47d7273"
-    "garro_sync.py" = "3ac0449be3b1a98bd7c64d6e33293e0f71b4d7773d41ad8da9986d09cd5ce2e0"
+    "garro_sync.py" = "14efd69b1ce21b30d8e73b046fd91c7217a662cf5d7d7804d48093f4548e6736"
     "relevar_compras.py" = "ee9eb74799f97ce01be1a794add4da18836dc5b233d9314ba8e2c66d1e656056"
     "requirements.txt" = "b3e919e8eac4bfae6f8d92ab116ee3fef65ce487bc818cbcbb38228be74e3703"
     "supabase-ca-2021.crt" = "700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7"
